@@ -1,0 +1,170 @@
+-- Fetch the `neokitty-shim` helper from the GitHub releases.
+--
+-- The shim is a pty proxy: it answers the terminal capability queries OpenTUI,
+-- viuer, chafa… send, and it advances the cursor over `a=T` images. Neovim
+-- cannot do either from Lua, hence a small native binary.
+--
+-- It is stored next to the other plugin data:
+--   stdpath("data")/neokitty/bin/neokitty-shim
+-- so it follows the editor installation and needs no root access.
+local M = {}
+
+local uv = vim.uv or vim.loop
+
+M.repo = "metal3d/neokitty"
+M.binary = "neokitty-shim"
+M._tried = false
+
+---@return string
+function M.bin_dir()
+  return vim.fn.stdpath("data") .. "/neokitty/bin"
+end
+
+---@return string
+function M.bin_path()
+  return M.bin_dir() .. "/" .. M.binary
+end
+
+--- Is the shim already available where we put it?
+---@return boolean
+function M.present()
+  return vim.fn.executable(M.bin_path()) == 1
+end
+
+--- Release asset name for this platform (`neokitty-shim_linux_amd64`, …).
+---@return string? asset
+function M.asset()
+  local uname = uv.os_uname()
+  local sys = uname.sysname
+  local os = sys == "Darwin" and "darwin" or (sys == "Linux" and "linux" or nil)
+  if not os then
+    return nil
+  end
+  local arch = uname.machine
+  if arch == "x86_64" or arch == "amd64" then
+    arch = "amd64"
+  elseif arch == "aarch64" or arch == "arm64" then
+    arch = "arm64"
+  else
+    return nil
+  end
+  return ("%s_%s_%s"):format(M.binary, os, arch)
+end
+
+--- Tag of the checked-out plugin, when it is installed from a tagged release.
+---@return string? tag
+local function plugin_tag()
+  local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h:h")
+  if vim.fn.isdirectory(root .. "/.git") == 0 then
+    return nil
+  end
+  local out = vim.fn.system({ "git", "-C", root, "describe", "--tags", "--exact-match" })
+  if vim.v.shell_error ~= 0 then
+    return nil
+  end
+  local tag = vim.trim(out)
+  return tag:match("^v%d") and tag or nil
+end
+
+--- Download URL, pinned to the plugin tag when there is one.
+---@return string? url
+function M.url()
+  local asset = M.asset()
+  if not asset then
+    return nil
+  end
+  local tag = plugin_tag()
+  if tag then
+    return ("https://github.com/%s/releases/download/%s/%s"):format(M.repo, tag, asset)
+  end
+  return ("https://github.com/%s/releases/latest/download/%s"):format(M.repo, asset)
+end
+
+---@return string?
+local function downloader()
+  for _, cmd in ipairs({ "curl", "wget" }) do
+    if vim.fn.executable(cmd) == 1 then
+      return cmd
+    end
+  end
+  return nil
+end
+
+--- Download (or refresh) the shim into `bin_dir()`.
+---@param cb? fun(ok: boolean, err?: string)
+function M.download(cb)
+  local url = M.url()
+  if not url then
+    local err = "no prebuilt binary for this platform"
+    vim.notify("[neokitty] " .. err, vim.log.levels.WARN)
+    return cb and cb(false, err) or nil
+  end
+  local tool = downloader()
+  if not tool then
+    local err = "curl or wget is required to download neokitty-shim"
+    vim.notify("[neokitty] " .. err, vim.log.levels.WARN)
+    return cb and cb(false, err) or nil
+  end
+
+  local dir = M.bin_dir()
+  vim.fn.mkdir(dir, "p")
+  local tmp = dir .. "/" .. M.binary .. ".download"
+  local cmd = tool == "curl"
+      and { "curl", "-fsSL", "--retry", "2", "-o", tmp, url }
+    or { "wget", "-q", "-O", tmp, url }
+
+  vim.notify("[neokitty] downloading neokitty-shim…", vim.log.levels.INFO)
+  vim.system(cmd, { text = true, timeout = 120000 }, vim.schedule_wrap(function(res)
+    local function fail(err)
+      pcall(uv.fs_unlink, tmp)
+      local msg = tostring(err)
+      local level = vim.log.levels.ERROR
+      if msg:find("404", 1, true) then
+        -- the repository has no release (yet), or no asset for this platform
+        msg = "no release asset for this platform (yet): see " .. url
+        level = vim.log.levels.WARN
+      end
+      vim.notify("[neokitty] " .. msg, level)
+      if cb then
+        cb(false, msg)
+      end
+    end
+    if res.code ~= 0 then
+      return fail((res.stderr or ""):gsub("%s+$", ""))
+    end
+    if vim.fn.filereadable(tmp) == 0 or vim.fn.getfsize(tmp) == 0 then
+      return fail("empty download")
+    end
+    vim.fn.setfperm(tmp, "rwxr-xr-x")
+    if not uv.fs_rename(tmp, M.bin_path()) then
+      return fail("cannot move the binary in place")
+    end
+    if not M.present() then
+      return fail("downloaded file is not executable")
+    end
+    vim.notify("[neokitty] neokitty-shim installed in " .. M.bin_path(), vim.log.levels.INFO)
+    if cb then
+      cb(true)
+    end
+  end))
+end
+
+--- Download the shim when it cannot be found anywhere (once per session).
+---@param opts? {force?: boolean}
+function M.ensure(opts)
+  opts = opts or {}
+  if M.present() and not opts.force then
+    return
+  end
+  local nk = require("neokitty")
+  if nk.shim_path() and not opts.force then
+    return
+  end
+  if M._tried and not opts.force then
+    return
+  end
+  M._tried = true
+  M.download()
+end
+
+return M
