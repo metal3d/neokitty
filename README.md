@@ -1,0 +1,199 @@
+# neokitty
+
+Kitty graphics protocol support for Neovim terminal buffers.
+
+Neovim's builtin terminal emulator (libvterm) has no graphics support: programs
+like `viu`, `chafa`, `timg`, `kitten icat`, `yazi` or the OpenCode TUI fall back
+to UTF-8/half-blocks when they run inside `:terminal`, even when the host
+terminal (Ghostty, kitty, WezTerm…) supports images.
+
+`neokitty` makes them work, **without patching Neovim**:
+
+- `neokitty.nvim` — a small Lua plugin that watches the kitty graphics escape
+  sequences programs emit inside a terminal buffer (`TermRequest`) and replays
+  them against the *host* terminal with `nvim_ui_send`, at the right screen
+  position, z-index above the text.
+- `neokitty-shim` — a ~500 line Go pty proxy that fixes the two things a Lua
+  plugin cannot: answering capability/geometry queries (`a=q`, `CSI 14t/16t/18t`,
+  `TIOCGWINSZ` pixel size) and advancing the terminal cursor over an image
+  (`a=T`) the way kitty does, so the shell prompt lands *below* the image
+  instead of on top of it.
+
+```mermaid
+flowchart LR
+  subgraph nvim["Neovim"]
+    term["terminal buffer<br/>(libvterm)"]
+    plugin["neokitty.nvim"]
+  end
+
+  shim["neokitty-shim"]
+  app["viu · chafa · kitten icat<br/>opencode · yazi"]
+  host["Ghostty / kitty"]
+
+  term -->|"pty"| shim
+  shim -->|"pty"| app
+  shim -.->|"replies + cursor advance"| app
+  term -.->|"TermRequest (APC)"| plugin
+  plugin -.->|"kitty APC via nvim_ui_send"| host
+  term -->|"text grid"| host
+```
+
+## Demo
+
+OpenCode's TUI running in a Neovim split, with its image preview rendered by
+the host terminal (the status line shows the pty shim as the command):
+
+![OpenCode TUI with an inline image preview inside a Neovim terminal](assets/opencode-tui.png)
+
+## Quick start
+
+The `neokitty-shim` binary is **downloaded automatically** on first start, from
+the GitHub release, into `stdpath("data")/neokitty/bin/`. No Go toolchain is
+needed. If you prefer to build it yourself (or your platform has no release
+asset), `make install` places it in `~/.local/bin` instead.
+
+```lua
+-- lazy.nvim
+```
+
+```lua
+{
+  "metal3d/neokitty",
+  -- dir = "~/Projects/neokitty",
+  lazy = false,
+  opts = {},
+}
+```
+
+Then:
+
+```vim
+:Neokitty term            " a shell that speaks kitty graphics
+:Neokitty term viu photo.jpg
+:Neokitty install         " re-download / refresh neokitty-shim
+```
+
+or with a keymap:
+
+```lua
+vim.keymap.set("n", "<leader>tt", function()
+  require("neokitty").terminal(nil, { split = "botright split" })
+end, { desc = "Terminal (kitty graphics)" })
+```
+
+Inside that terminal, `viu`, `chafa --format kitty`, `timg -pk`, `yazi`
+previews, … render as real images.
+
+## Configuration
+
+```lua
+require("neokitty").setup({
+  zindex = 1,        -- images are drawn above text (required: bgs would hide them)
+  refresh_ms = 250,  -- placement refresh interval
+  answer_queries = true, -- answered by the shim when it is in use
+  use_shim = true,   -- wrap terminals spawned by :Neokitty term
+  shim = nil,        -- path override, default: $PATH, ~/.local/bin, data dir
+  auto_download = true, -- fetch the release binary when the shim is missing
+  debug = false,     -- NEOKITTY_LOG=1 (or "-" for stderr) to trace
+})
+```
+
+Plugins that spawn their own terminal can opt in:
+
+```lua
+-- opencode.nvim: run the TUI through the shim
+local nk = require("neokitty")
+local argv = { "opencode" }
+local shim = nk.shim_path()
+if shim then
+  argv = vim.list_extend({ shim, "--cell", ("%dx%d"):format(
+    require("neokitty.render").cell_size().width,
+    require("neokitty.render").cell_size().height), "--" }, argv)
+end
+vim.fn.jobstart(argv, { term = true, env = nk.term_env() })
+```
+
+## What works
+
+| Feature | Status |
+| --- | --- |
+| `a=t` / `a=T` (PNG, RGB, RGBA) | ✅ |
+| `t=d` (inline data), `t=f`/`t=t` (file / temp file) | ✅ |
+| chunked transmissions (`m=1`) | ✅ |
+| `a=p` (place at cursor), `a=d` (delete) | ✅ |
+| capability queries (`a=q`) | ✅ |
+| `CSI 14t`/`16t`/`18t` + `TIOCGWINSZ` pixel size | ✅ (shim) |
+| cursor advance after `a=T` | ✅ (shim) |
+| scrolling / cropping | ✅ native (unicode placeholders, ghostty/kitty) |
+| scrolling / cropping (wezterm) | image hidden until fully visible |
+| unicode placeholders (`U=1`) | ❌ |
+| animations (`a=f`, `a=a`) | ❌ |
+| sixel / iTerm2 protocols | ❌ |
+
+## How images are anchored
+
+On terminals that support **unicode placeholders** (ghostty, kitty), the image
+is transmitted once and its cells are rendered as ordinary grid cells holding
+`U+10EEEE` placeholders (`virt_text` extmarks). The image then behaves like
+text: it scrolls, it is cropped by the terminal when only partly visible, and it
+is clipped by the Neovim window. The image id and placement id are encoded in
+the cell foreground/underline colours, which is what ghostty implements (it
+ignores `i=`/`p=` for placeholder placements).
+
+On other terminals (wezterm) the plugin falls back to cursor-positioned
+placements that must be re-emitted after scrolls; those cannot be cropped by
+the window, so partially visible images are hidden.
+
+## Known limitations
+
+- **`d=p` is ignored by Ghostty.** Deleting is done with `d=i`.
+- **No unicode placeholders.** Clients that place images by writing
+  `U+10EEEE` cells into the grid (`U=1`) are not supported yet; the placeholder
+  characters would be rendered as text by libvterm.
+- The shim adds one process per terminal; it only wraps the pty of terminals
+  started through `:Neokitty term`.
+
+## Upstream: what Neovim would need
+
+The two missing pieces are small and already tracked upstream
+([neovim#32189](https://github.com/neovim/neovim/issues/32189)):
+
+1. **PTY pixel size** — propagate the TUI's `ws_xpixel`/`ws_ypixel` (and answer
+   `CSI 14t/16t/18t`) so `ioctl(TIOCGWINSZ)` and geometry queries work inside
+   `:terminal`. Sub-issues: neovim#42918, neovim#42919.
+2. **Kitty graphics in `:terminal`** — in `src/nvim/terminal.c`:
+   - `on_apc()`: forward `ESC _ G … ESC \` to `TermRequest` (already the case)
+     and, for `a=T`, feed the cursor advance into vterm
+     (`c` columns × `r` rows, `C=1` disables it);
+   - `on_apc()`/`on_dsc()`: do not drop fragments with `frag.len == 0`
+     (`if (frag.str == NULL || frag.len == 0) return 0;` breaks chunked
+     transfers);
+   - render with the now-merged `vim.ui.img` API (neovim#37914) so images are
+     anchored to buffer cells and survive scrolling natively.
+
+With those, `neokitty.nvim` becomes a thin consumer of `vim.ui.img` and the
+shim is no longer needed.
+
+## Release
+
+Pushing a tag builds the shim for `linux/amd64`, `linux/arm64`, `darwin/amd64`
+and `darwin/arm64` and attaches the binaries to the GitHub release
+(`.github/workflows/release.yml`). The workflow can also be started from the
+Actions tab with a tag name, and it uses GitHub's automatically generated
+release notes, grouped by label through `.github/release.yml`.
+
+The plugin downloads the asset matching the current platform, preferring the
+exact tag of the checkout when there is one.
+
+## Development
+
+```sh
+make build     # build bin/neokitty-shim
+make install   # install it in ~/.local/bin
+make fmt       # stylua + gofmt
+make test      # go vet + headless protocol tests (requires nvim)
+```
+
+## License
+
+MIT © Patrice Ferlet. See [LICENSE](LICENSE).
