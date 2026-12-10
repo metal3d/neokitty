@@ -52,6 +52,11 @@ the host terminal (the status line shows the pty shim as the command):
 
 ![OpenCode TUI with an inline image preview inside a Neovim terminal](assets/opencode-tui.png)
 
+That screenshot comes from [**opencode.nvim**](https://github.com/metal3d/opencode.nvim),
+which runs the real OpenCode TUI in a side panel and detects `neokitty`: when
+the plugin is installed it launches the panel through the shim on its own, with
+nothing to configure.
+
 ## Quick start
 
 The `neokitty-shim` binary is **downloaded automatically** on first start, from
@@ -105,10 +110,12 @@ require("neokitty").setup({
 })
 ```
 
-Plugins that spawn their own terminal can opt in:
+[opencode.nvim](https://github.com/metal3d/opencode.nvim) already does this for
+its panel, automatically and only when `neokitty` is available.
+
+Other plugins that spawn their own terminal can opt in the same way:
 
 ```lua
--- opencode.nvim: run the TUI through the shim
 local nk = require("neokitty")
 local argv = { "opencode" }
 local shim = nk.shim_path()
