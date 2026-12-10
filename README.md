@@ -7,12 +7,19 @@ like `viu`, `chafa`, `timg`, `kitten icat`, `yazi` or the OpenCode TUI fall back
 to UTF-8/half-blocks when they run inside `:terminal`, even when the host
 terminal (Ghostty, kitty, WezTerm…) supports images.
 
+> Neovim is working on this natively: the image API (`vim.ui.img`) landed for
+> 0.13 ([neovim#30889](https://github.com/neovim/neovim/issues/30889)) and
+> graphics in `:terminal` is tracked in
+> [neovim#32189](https://github.com/neovim/neovim/issues/32189). Until those
+> land, `neokitty` fills the gap — see [Upstream](#upstream-what-neovim-would-need).
+
 `neokitty` makes them work, **without patching Neovim**:
 
 - `neokitty.nvim` — a small Lua plugin that watches the kitty graphics escape
   sequences programs emit inside a terminal buffer (`TermRequest`) and replays
-  them against the *host* terminal with `nvim_ui_send`, at the right screen
-  position, z-index above the text.
+  them against the *host* terminal with `nvim_ui_send`: unicode placeholders
+  anchored to the grid for inline `a=T` displays, direct placements for
+  TUI-driven `a=p`.
 - `neokitty-shim` — a ~500 line Go pty proxy that fixes the two things a Lua
   plugin cannot: answering capability/geometry queries (`a=q`, `CSI 14t/16t/18t`,
   `TIOCGWINSZ` pixel size) and advancing the terminal cursor over an image
