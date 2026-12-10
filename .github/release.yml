@@ -1,0 +1,38 @@
+# Automatically generated release notes.
+#
+# Used by .github/workflows/release.yml (`generate_release_notes: true`) and by
+# GitHub's "Generate release notes" button. Entries come from the pull requests
+# merged since the previous tag, grouped by label.
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - skip-changelog
+  categories:
+    - title: Breaking changes
+      labels:
+        - breaking
+        - semver-major
+    - title: Features
+      labels:
+        - feat
+        - feature
+        - enhancement
+        - semver-minor
+    - title: Bug fixes
+      labels:
+        - fix
+        - bug
+        - semver-patch
+    - title: Documentation
+      labels:
+        - docs
+        - documentation
+    - title: Build & CI
+      labels:
+        - ci
+        - build
+        - dependencies
+    - title: Other changes
+      labels:
+        - "*"

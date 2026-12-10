@@ -1,0 +1,83 @@
+name: release
+
+# Build the pty shim for every supported platform and publish the binaries in a
+# GitHub release. `neokitty.nvim` downloads `neokitty-shim_<os>_<arch>` from
+# `releases/latest/download/` (or from the tag matching the plugin checkout).
+#
+# Two ways to run it:
+#   - push a version tag (`git tag v0.1.0 && git push origin v0.1.0`);
+#   - Actions → release → "Run workflow" and give the tag to publish.
+#
+# The release is created once, by the `release` job, after every binary is
+# built: publishing from the matrix jobs would generate the release notes once
+# per platform.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: neokitty-shim (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Test
+        run: go vet ./... && go test ./...
+
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags "-s -w" \
+            -o "dist/neokitty-shim_${GOOS}_${GOARCH}" ./cmd/neokitty-shim
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neokitty-shim_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: dist/neokitty-shim_*
+          if-no-files-found: error
+
+  release:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/neokitty-shim_*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
