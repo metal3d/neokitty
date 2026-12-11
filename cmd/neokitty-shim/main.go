@@ -17,6 +17,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -168,6 +169,12 @@ func (p *parser) finishString() {
 func (p *parser) handleCSI(seq []byte) {
 	body := string(seq)
 	switch body {
+	case "\x1b[c", "\x1b[0c": // device attributes
+		// Answer it here: Neovim's libvterm also answers, but its reply arrives
+		// late and can be left unread by the client, where the shell then
+		// echoes it as `^[[?61;22c`. One answer, immediately.
+		p.reply("\x1b[?62;22c")
+		return
 	case "\x1b[14t": // text area size in pixels
 		ws, err := p.hostSize()
 		if err == nil {
@@ -183,6 +190,14 @@ func (p *parser) handleCSI(seq []byte) {
 			p.reply(fmt.Sprintf("\x1b[8;%d;%dt", ws.Rows, ws.Cols))
 			return
 		}
+	case "\x1b[2J", "\x1b[3J", "\x1b[?1049h", "\x1b[?1049l":
+		// kitty requires clearing the visible images on `clear` (ED2), on
+		// scrollback clear and on alternate-screen switches. Neovim's libvterm
+		// swallows these, so the host terminal never sees them: notify the
+		// plugin instead, which owns the placements.
+		p.write(seq)
+		p.write([]byte("\x1b_Gx=nkclear\x1b\\"))
+		return
 	}
 	p.write(seq)
 }
@@ -234,7 +249,7 @@ func (p *parser) handleAPC(seq []byte) {
 		p.write(seq)
 		return
 	}
-	ctrl, _, _ := parseKitty(body)
+	ctrl, payload, _ := parseKitty(body)
 
 	action := ctrl["a"]
 	more := ctrl["m"] == "1"
@@ -259,8 +274,13 @@ func (p *parser) handleAPC(seq []byte) {
 		// capability query: answer it, never forward
 		status := "OK"
 		if ctrl["t"] == "f" || ctrl["t"] == "t" {
-			// file transmission is handled by the plugin
-			status = "OK"
+			// The terminal reads file payloads on its own machine. If the path
+			// is not here, it cannot be reached from the terminal either (the
+			// client runs on the other side of ssh, or the editor does), so
+			// tell the client to fall back to inline data.
+			if !fileReachable(payload) {
+				status = "ENOENT: file not found on this host"
+			}
 		}
 		p.reply(fmt.Sprintf("\x1b_Gi=%s;%s\x1b\\", ctrl["i"], status))
 		return
@@ -305,6 +325,22 @@ func parseKitty(seq string) (map[string]string, string, bool) {
 	return m, payload, found
 }
 
+// fileReachable reports whether the client's file payload exists on this host.
+// The host terminal reads `t=f`/`t=t` payloads itself, so a file that only
+// exists on the client's machine (a client reached through ssh) is unusable:
+// the client must fall back to inline data.
+func fileReachable(payload string) bool {
+	if payload == "" {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(payload))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	_, err = os.Stat(string(raw))
+	return err == nil
+}
+
 // shortPayload is used for logging only.
 func shortPayload(s string) string {
 	if len(s) <= 24 {
@@ -337,24 +373,18 @@ func (p *parser) advanceCursor(ctrl map[string]string) {
 	if cols <= 0 || rows <= 0 || cols > 4096 || rows > 4096 {
 		return
 	}
+	// Move down by rows-1 with IND (ESC D): it scrolls at the bottom of the
+	// screen, exactly like the terminal does when it makes room for the image.
+	// CUD (CSI n B) clamps instead and would create no line at all, leaving the
+	// editor's grid (and the placeholders anchored on it) short.
 	var b strings.Builder
-	b.WriteString("\x1b7") // save cursor
-	spaces := strings.Repeat(" ", cols)
-	for i := 0; i < rows; i++ {
-		b.WriteString("\x1b8") // restore to the image origin
-		if i > 0 {
-			fmt.Fprintf(&b, "\x1b[%dB", i)
-		}
-		b.WriteString(spaces)
+	for i := 1; i < rows; i++ {
+		b.WriteString("\x1bD")
 	}
-	// Do not restore after the last row: kitty leaves the cursor to the right
-	// of the placement and down by rows-1 (rows go from the top-left cell to
-	// the bottom-right one). Emitting the spaces naturally reproduces that,
-	// including the extra line when the image reaches the right edge. It used
-	// to jump down by `rows`, one line too far: programs that rewind by the
-	// image height before the next frame (viu on animated GIFs) then drifted
-	// one line per frame.
-	// "\x1b8" == DECRC, "\x1b[<n>B" == CUD (never scrolls)
+	// ... and leave the cursor to the right of the placement, like kitty. CUF
+	// clamps at the right margin (it does not scroll), which is close enough;
+	// clients that print after an image usually emit a newline first.
+	fmt.Fprintf(&b, "\x1b[%dC", cols)
 	p.write([]byte(b.String()))
 }
 

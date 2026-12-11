@@ -52,6 +52,123 @@ eq(render.map_z("-1073741823"), -1073741823, "z-index below text kept")
 eq(render.map_z("-2000000000"), -1, "z-index below backgrounds clamped")
 eq(render.map_z("-1"), -1, "negative z-index kept")
 
+-- transmission strategy: files locally, inline data when the terminal is on
+-- the other side of an ssh connection
+local function capture_emit(fn)
+  local out = {}
+  local orig = kitty.emit
+  kitty.emit = function(d)
+    out[#out + 1] = d
+  end
+  local ok, err = pcall(fn)
+  kitty.emit = orig
+  if not ok then
+    error(err)
+  end
+  return table.concat(out)
+end
+
+local nk = require("neokitty")
+local ssh_vars = { "SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT" }
+local saved = { ssh = {}, transfer = nk.config.transfer }
+for _, name in ipairs(ssh_vars) do
+  saved.ssh[name] = vim.env[name]
+  vim.env[name] = nil
+end
+nk.config.transfer = "auto"
+eq(render.remote(), false, "local terminal: file transfer")
+vim.env.SSH_CONNECTION = "10.0.0.1 1234 10.0.0.2 22"
+eq(render.remote(), true, "ssh terminal: inline transfer")
+nk.config.transfer = "file"
+eq(render.remote(), false, "transfer=file forces files")
+nk.config.transfer = "inline"
+eq(render.remote(), true, "transfer=inline forces inline")
+
+local file_img = render.set_image(41, { f = "24", s = "2", v = "1" }, "\1\2\3\4\5\6")
+nk.config.transfer = "file"
+local file_out = capture_emit(function()
+  render.ensure_transmitted(file_img)
+end)
+if not file_out:find("t=f", 1, true) then
+  failures = failures + 1
+  io.stderr:write(("FAIL file transmission, got: %s\n"):format(vim.inspect(file_out)))
+end
+render.forget(41)
+
+-- big enough for two chunks (4096 base64 chars each)
+local big = string.rep("\1\2\3", 1600)
+local inline_img = render.set_image(42, { f = "24", s = "80", v = "20" }, big)
+nk.config.transfer = "inline"
+local inline_out = capture_emit(function()
+  render.ensure_transmitted(inline_img)
+end)
+if inline_out:find("t=f", 1, true) or not inline_out:find("m=0", 1, true) then
+  failures = failures + 1
+  io.stderr:write(("FAIL inline transmission, got: %s\n"):format(vim.inspect(inline_out)))
+end
+-- the chunks must reassemble to the original data, the first one carrying the
+-- control keys and the following ones only `m` (and q)
+local chunks = {}
+for seq in inline_out:gmatch("\27_G([^\27]*)\27\\") do
+  local payload = seq:match(";(.*)$") or ""
+  chunks[#chunks + 1] = payload
+  local i = #chunks
+  if i == 1 then
+    if not seq:find("a=t", 1, true) or not seq:find("i=" .. tostring(inline_img.outer), 1, true) then
+      failures = failures + 1
+      io.stderr:write(("FAIL first inline chunk lost its control keys: %s\n"):format(seq))
+    end
+  elseif seq:find("a=", 1, true) or seq:find("i=", 1, true) then
+    failures = failures + 1
+    io.stderr:write(("FAIL follow-up inline chunk carries control keys: %s\n"):format(seq))
+  end
+end
+if #chunks < 2 then
+  failures = failures + 1
+  io.stderr:write("FAIL inline transmission used a single chunk\n")
+end
+if vim.base64.decode(table.concat(chunks)) ~= big then
+  failures = failures + 1
+  io.stderr:write("FAIL inline payload does not round-trip\n")
+end
+render.forget(42)
+nk.config.transfer = saved.transfer
+for _, name in ipairs(ssh_vars) do
+  vim.env[name] = saved.ssh[name]
+end
+
+-- placeholder detection: ghostty/kitty by TERM_PROGRAM, and over ssh where
+-- TERM_PROGRAM is not forwarded
+local saved_env = {
+  prog = vim.env.TERM_PROGRAM,
+  term = vim.env.TERM,
+  ssh = saved.ssh,
+}
+for _, name in ipairs(ssh_vars) do
+  vim.env[name] = nil
+end
+local saved_cfg = nk.config.placeholders
+nk.config.placeholders = nil
+vim.env.SSH_CONNECTION = nil
+vim.env.TERM = "xterm-256color"
+vim.env.TERM_PROGRAM = "ghostty"
+eq(render.placeholders(), true, "ghostty uses placeholders")
+vim.env.TERM_PROGRAM = "wezterm"
+eq(render.placeholders(), false, "wezterm uses direct placement")
+vim.env.TERM_PROGRAM = nil
+vim.env.SSH_CONNECTION = "10.0.0.1 1234 10.0.0.2 22"
+eq(render.placeholders(), true, "ssh assumes placeholders")
+vim.env.SSH_CONNECTION = nil
+eq(render.placeholders(), false, "plain xterm does not")
+vim.env.TERM = "xterm-ghostty"
+eq(render.placeholders(), true, "TERM=xterm-ghostty is enough")
+nk.config.placeholders = saved_cfg
+vim.env.TERM_PROGRAM = saved_env.prog
+vim.env.TERM = saved_env.term
+for _, name in ipairs(ssh_vars) do
+  vim.env[name] = saved_env.ssh[name]
+end
+
 -- release asset naming / data dir
 local install = require("neokitty.install")
 eq(install.asset(), ("neokitty-shim_%s_%s"):format(
