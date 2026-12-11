@@ -252,7 +252,32 @@ end
 ---@param p neokitty.Placement
 function M.set_placement(buf, pid, p)
   M.placements[buf] = M.placements[buf] or {}
+  M.seq = (M.seq or 0) + 1
+  p.seq = M.seq
   M.placements[buf][pid] = p
+end
+
+local function overlaps(a, b)
+  return a.line <= b.line + b.height - 1
+    and a.line + a.height - 1 >= b.line
+    and a.col <= b.col + b.width - 1
+    and a.col + a.width - 1 >= b.col
+end
+
+--- True when a newer image covers this one. Terminals stack placements: the
+--- newest is on top. Re-emitting an older placement would bring it back above
+--- (an image preview's thumbnail, for instance), so keep it in the terminal
+--- but stop refreshing it until the covering image is gone.
+---@param pls table<integer, neokitty.Placement>
+---@param p neokitty.Placement
+---@return boolean
+local function covered(pls, p)
+  for _, q in pairs(pls) do
+    if q ~= p and (q.seq or 0) > (p.seq or 0) and overlaps(p, q) then
+      return true
+    end
+  end
+  return false
 end
 
 -- ------------------------------------------------------------ placeholders
@@ -470,7 +495,9 @@ local function draw_direct(buf, force, prefix)
       local restore = cursor_restore(win)
       local out = {}
       for _, p in pairs(pls) do
-        if (p.mode == "inline" and p.placeholder) or p.raw then
+        if covered(pls, p) then
+          -- hidden behind a newer image
+        elseif (p.mode == "inline" and p.placeholder) or p.raw then
           goto continue
         end
         local img = M.images[p.img]
@@ -523,7 +550,9 @@ function M.draw(buf, force, prefix)
   local direct = false
   for _, p in pairs(pls) do
     local img = M.images[p.img]
-    if p.mode == "inline" and M.placeholders() then
+    if covered(pls, p) then
+      -- a newer placement covers it: leave the terminal placement alone
+    elseif p.mode == "inline" and M.placeholders() then
       -- placeholder placements live in the buffer grid: they only need to be
       -- (re)rendered when the anchor changes, not when the window scrolls.
       if img and (force or not p.placeholder) then
