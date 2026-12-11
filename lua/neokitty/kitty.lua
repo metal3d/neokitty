@@ -81,12 +81,16 @@ function M.transmit(id, ctrl, data)
     local part = b64:sub(pos, pos + chunk - 1)
     pos = pos + #part
     local more = pos <= len
-    local c = { a = "t", i = id, q = 2, m = more and 1 or 0 }
+    local c
     if first then
+      c = { a = "t", i = id, q = 2, m = more and 1 or 0 }
       for k, v in pairs(ctrl) do
         c[k] = v
       end
       first = false
+    else
+      -- kitty: follow-up chunks carry only `m` (and optionally `q`)
+      c = { m = more and 1 or 0, q = 2 }
     end
     out[#out + 1] = M.seq(c, part)
   end
@@ -94,6 +98,47 @@ function M.transmit(id, ctrl, data)
     out[#out + 1] = M.seq({ a = "t", i = id, q = 2, m = 0 })
   end
   M.emit(table.concat(out))
+end
+
+--- Transmit *and display* inline data at a screen cell, in one write.
+---
+--- Used for shared-memory frames when the terminal is on another machine: the
+--- terminal cannot open our `/dev/shm`, so the bytes travel in the sequence.
+---@param id integer
+---@param ctrl table<string, string|number> extra control keys (f, s, v, ...)
+---@param data string raw image bytes
+---@param row integer 1-based screen row
+---@param col integer 1-based screen column
+---@param opts { width: integer, height: integer }
+---@return string
+function M.display(id, ctrl, data, row, col, opts)
+  local b64 = vim.base64.encode(data)
+  local chunk = 4096
+  local pos = 1
+  local len = #b64
+  local out = { ("\27[%d;%dH"):format(row, col) }
+  local first = true
+  while pos <= len do
+    local part = b64:sub(pos, pos + chunk - 1)
+    pos = pos + #part
+    local more = pos <= len
+    local c
+    if first then
+      c = { a = "T", i = id, q = 2, m = more and 1 or 0, C = 1 }
+      for k, v in pairs(ctrl) do
+        c[k] = v
+      end
+      if opts then
+        c.c = opts.width
+        c.r = opts.height
+      end
+      first = false
+    else
+      c = { m = more and 1 or 0, q = 2 }
+    end
+    out[#out + 1] = M.seq(c, part)
+  end
+  return table.concat(out)
 end
 
 --- Transmit an image living in a POSIX shared memory object (the terminal

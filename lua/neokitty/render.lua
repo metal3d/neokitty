@@ -104,7 +104,20 @@ function M.placeholders()
     return cfg.placeholders
   end
   local prog = (vim.env.TERM_PROGRAM or ""):lower()
-  return prog:find("ghostty") ~= nil or prog:find("kitty") ~= nil
+  if prog ~= "" then
+    return prog:find("ghostty") ~= nil or prog:find("kitty") ~= nil
+  end
+  -- TERM_PROGRAM is usually not forwarded over ssh, so the terminal is on the
+  -- other side. Direct placements vanish as soon as the image is not entirely
+  -- visible (they cannot be cropped), which is much worse than the risk of
+  -- placeholders on a non-kitty terminal: Neokitty is only useful in front of
+  -- a kitty-capable one anyway.
+  if (vim.env.SSH_CONNECTION or vim.env.SSH_TTY or vim.env.SSH_CLIENT) ~= nil then
+    return true
+  end
+  -- Some users override TERM=xterm-ghostty without TERM_PROGRAM.
+  local term = (vim.env.TERM or ""):lower()
+  return term:find("ghostty", 1, true) ~= nil or term:find("kitty", 1, true) ~= nil
 end
 
 --- Map a client-provided z-index to something usable inside Neovim.
@@ -197,25 +210,47 @@ function M.set_shm_image(img_id, ctrl, name)
   return img
 end
 
+--- True when the host terminal lives on another machine.
+---
+--- The terminal reads `t=f`/`t=s` payloads itself, on its own side of the
+--- connection: over ssh the paths and shared memory objects do not exist there.
+--- Inline transmission (`t=d`) is the only thing that works.
+---@return boolean
+function M.remote()
+  local cfg = require("neokitty").config
+  if cfg.transfer == "inline" then
+    return true
+  end
+  if cfg.transfer == "file" then
+    return false
+  end
+  return (vim.env.SSH_CONNECTION or vim.env.SSH_TTY or vim.env.SSH_CLIENT) ~= nil
+end
+
+---@param path string
+---@return string? data
+local function read_file(path)
+  local fd = uv.fs_open(path, "r", 438)
+  if not fd then
+    return nil
+  end
+  local stat = uv.fs_fstat(fd)
+  if not stat or stat.size <= 0 then
+    uv.fs_close(fd)
+    return nil
+  end
+  local data = uv.fs_read(fd, stat.size, 0)
+  uv.fs_close(fd)
+  if not data or #data ~= stat.size then
+    return nil
+  end
+  return data
+end
+
 --- Make sure the host terminal knows about this image.
 ---@param img neokitty.Image
 function M.ensure_transmitted(img)
   if img.transmitted then
-    return
-  end
-  if img.shm then
-    local ctrl = { f = img.format }
-    if img.width then
-      ctrl.s = img.width
-    end
-    if img.height then
-      ctrl.v = img.height
-    end
-    kitty.transmit_shm(img.outer, ctrl, img.shm)
-    img.transmitted = true
-    return
-  end
-  if not img.path then
     return
   end
   local ctrl = { f = img.format }
@@ -225,7 +260,29 @@ function M.ensure_transmitted(img)
   if img.height then
     ctrl.v = img.height
   end
-  kitty.transmit_file(img.outer, ctrl, img.path)
+  if img.shm then
+    local data = M.remote() and read_file("/dev/shm/" .. img.shm) or nil
+    if data then
+      log.debug(("transmit id=%d via inline (shm copy, %d bytes)"):format(img.outer, #data))
+      kitty.transmit(img.outer, ctrl, data)
+    else
+      log.debug(("transmit id=%d via shm %s"):format(img.outer, img.shm))
+      kitty.transmit_shm(img.outer, ctrl, img.shm)
+    end
+    img.transmitted = true
+    return
+  end
+  if not img.path then
+    return
+  end
+  local data = M.remote() and read_file(img.path) or nil
+  if data then
+    log.debug(("transmit id=%d via inline (%d bytes)"):format(img.outer, #data))
+    kitty.transmit(img.outer, ctrl, data)
+  else
+    log.debug(("transmit id=%d via file %s"):format(img.outer, img.path))
+    kitty.transmit_file(img.outer, ctrl, img.path)
+  end
   img.transmitted = true
 end
 
@@ -427,25 +484,33 @@ function M.forward_frame(buf, p, ctrl, name)
       local g = geometry(p, win)
       if g then
         local restore = cursor_restore(win)
-        local c = {
-          a = "T",
-          t = "s",
-          f = ctrl.f or "24",
-          s = ctrl.s,
-          v = ctrl.v,
-          i = p.frame_outer,
-          C = 1,
-          q = 2,
-          m = 1,
-          c = g.cols,
-          r = g.rows,
-        }
-        kitty.emit(
-          ("\27[%d;%dH"):format(g.row, g.col)
+        local data = M.remote() and read_file("/dev/shm/" .. name) or nil
+        local seq
+        if data then
+          -- the terminal cannot open our shared memory: send the bytes inline
+          seq = kitty.display(p.frame_outer, {
+            f = ctrl.f or "24",
+            s = ctrl.s,
+            v = ctrl.v,
+          }, data, g.row, g.col, { width = g.cols, height = g.rows })
+        else
+          local c = {
+            a = "T",
+            t = "s",
+            f = ctrl.f or "24",
+            s = ctrl.s,
+            v = ctrl.v,
+            i = p.frame_outer,
+            C = 1,
+            q = 2,
+            m = 1,
+            c = g.cols,
+            r = g.rows,
+          }
+          seq = ("\27[%d;%dH"):format(g.row, g.col)
             .. kitty.seq(c, vim.base64.encode(name))
-            .. kill
-            .. restore
-        )
+        end
+        kitty.emit(seq .. kill .. restore)
         require("neokitty.log").debug(("frame id=%d alive=%d kill=%s"):format(
           p.frame_outer,
           #p.frames,
@@ -522,6 +587,13 @@ function M.draw(buf, force, prefix)
   end
   local direct = false
   for _, p in pairs(pls) do
+    if p.ns and (p.mode == "direct" or not M.placeholders()) then
+      -- the placement changed rendering mode: drop the placeholder cells
+      pcall(vim.api.nvim_buf_clear_namespace, buf, p.ns, 0, -1)
+      pcall(vim.api.nvim_del_namespace, p.ns)
+      p.ns = nil
+      p.placeholder = nil
+    end
     local img = M.images[p.img]
     if p.mode == "inline" and M.placeholders() then
       -- placeholder placements live in the buffer grid: they only need to be
@@ -529,6 +601,19 @@ function M.draw(buf, force, prefix)
       if img and (force or not p.placeholder) then
         M.ensure_transmitted(img)
         render_placeholders(buf, p, img, prefix)
+        -- The image is virtual text: Neovim does not scroll for it, so an
+        -- image anchored near the bottom stays mostly below the visible area.
+        -- Put the window cursor on its last row: Neovim then scrolls like a
+        -- terminal making room for the image.
+        for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+          if vim.api.nvim_win_is_valid(win) then
+            local info = vim.fn.getwininfo(win)[1]
+            local last = p.line + p.height - 1
+            if info and last > info.topline + info.height - 1 then
+              pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+            end
+          end
+        end
         prefix = nil
       end
     else
@@ -629,15 +714,9 @@ function M.clear(buf)
         kitty.delete(id)
       end
       M.delete_cell(buf, p)
-      -- the frames may also live in the terminal's scrollback, where the image
-      -- ids do not reach: wipe every image, then put our own placements back
-      kitty.delete_all()
       require("neokitty.log").debug(("raw clear %d frame(s)"):format(#p.frames))
       p.frames = {}
       redraw_soon()
-      vim.schedule(function()
-        require("neokitty.render").draw_all(true)
-      end)
     end
     if p.ns then
       pcall(vim.api.nvim_buf_clear_namespace, buf, p.ns, 0, -1)
@@ -700,11 +779,20 @@ function M.setup()
       M.draw_all(math.floor((ticks * ms) / 1000) % 4 == 0)
     end)
   )
-  vim.api.nvim_create_autocmd({ "VimResized", "WinScrolled" }, {
+  vim.api.nvim_create_autocmd("WinScrolled", {
+    group = group,
+    callback = function()
+      M.draw_all()
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, {
     group = group,
     callback = function()
       M.reset_cell_size()
-      M.draw_all()
+      -- keep the images: re-emit them at the new geometry, then repaint so the
+      -- host terminal drops any pixel left from the old layout
+      M.draw_all(true)
+      pcall(vim.cmd, "redraw!")
     end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {

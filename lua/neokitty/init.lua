@@ -13,6 +13,12 @@ M.defaults = {
   -- Answer kitty capability queries ourselves. Disabled automatically when the
   -- pty shim (`neokitty-shim`) is in use, since the shim already answers them.
   answer_queries = true,
+  -- How images reach the host terminal. "file" lets the terminal read our cache
+  -- file (`t=f`), which only works when the terminal and Neovim run on the same
+  -- machine; "inline" sends the bytes in the escape sequence itself (`t=d`),
+  -- which is slower but the only option over ssh; "auto" picks inline when an
+  -- ssh session is detected.
+  transfer = "auto", ---@type "auto"|"file"|"inline"
   -- Where downloaded images are cached before being handed to the terminal.
   cache_dir = nil, ---@type string?
   -- Where the shim is installed (default: the plugin dir when it is managed by
