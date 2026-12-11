@@ -415,6 +415,9 @@ local function float_rects()
   return out
 end
 
+---@type fun(p: neokitty.Placement, win: integer): table?
+local geometry
+
 --- True when the placement cannot be shown: its buffer is not displayed in the
 --- current tab, or a floating window (image preview, hover, …) covers it.
 --- The images are drawn above the text, so a float cannot hide them by itself.
@@ -497,7 +500,7 @@ local function redraw_soon()
   end)
 end
 
-local function geometry(p, win)
+function geometry(p, win)
   local info = vim.fn.getwininfo(win)[1]
   if not info or info.height <= 0 or info.width <= 0 then
     return nil
