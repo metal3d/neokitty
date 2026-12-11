@@ -7,10 +7,11 @@ local ns = vim.api.nvim_create_namespace("neokitty.log")
 
 ---@param msg string
 function M.debug(msg)
-  if not require("neokitty").config.debug then
+  -- NEOKITTY_LOG alone is enough: setting it is an explicit request to trace.
+  local path = vim.env.NEOKITTY_LOG
+  if not require("neokitty").config.debug and path == nil then
     return
   end
-  local path = vim.env.NEOKITTY_LOG
   if path == "-" then
     io.stderr:write("[neokitty] " .. msg .. "\n")
     return

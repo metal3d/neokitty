@@ -188,12 +188,15 @@ end
 --- Delete all placements of an image, or the image itself.
 ---@param img_id integer
 ---@param placement_id? integer
-function M.delete(img_id, _placement_id)
+---@param img_id integer
+---@param keep_data? boolean delete the placement but keep the pixels (lowercase
+---  `i`), which is what a TUI does before moving an image again
+function M.delete(img_id, keep_data)
   -- NOTE: `d=p` (delete by placement id) is not honoured by every terminal
   -- (ghostty ignores it); we keep one placement per image so the image id is
   -- enough. Uppercase `I` also frees the pixels: lowercase `i` only drops the
   -- placement, and a video would grow the terminal's memory frame after frame.
-  M.emit(M.seq({ a = "d", d = "I", i = img_id, q = 2 }))
+  M.emit(M.seq({ a = "d", d = keep_data and "i" or "I", i = img_id, q = 2 }))
 end
 
 --- Delete every image known to the terminal.

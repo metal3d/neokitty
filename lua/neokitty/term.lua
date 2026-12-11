@@ -262,6 +262,7 @@ local function on_sequence(buf, chan, data)
   local s = state(buf)
   local cfg = require("neokitty").config
 
+
   if ctrl.x == "nkclear" then
     -- the program cleared the screen (clear(1), alt-screen switch): kitty
     -- requires the images to go with it
@@ -382,7 +383,8 @@ local function on_sequence(buf, chan, data)
     if what == "a" then
       local img_id = tonumber(ctrl.i)
       if img_id then
-        render.del_image(buf, img_id)
+        -- lowercase: drop the placements, keep the pixels for a later place
+        render.del_image(buf, img_id, true)
       end
       return
     end
@@ -392,25 +394,56 @@ local function on_sequence(buf, chan, data)
         return
       end
       if ctrl.p then
-        -- remove the placement only; the image data is kept (the client usually
-        -- re-places it right away, e.g. on every TUI frame)
-        local key = ("%s:%s"):format(ctrl.i, ctrl.p)
+        -- remove that placement only; the client usually re-places the image
+        -- right away (a TUI redraw). The placement ids are stored under
+        -- "p:<placement>", the same key a=p uses.
+        local key = "p:" .. ctrl.p
         local pid = s.pids[key]
+        log.debug(("delete d=%s i=%s p=%s pid=%s"):format(what, ctrl.i, ctrl.p, tostring(pid)))
         if pid then
-          render.del_placement(buf, pid)
+          render.del_placement(buf, pid, what == "i")
           s.pids[key] = nil
         end
+        if what == "I" then
+          render.forget(img_id)
+        end
       else
-        render.del_image(buf, img_id)
+        render.del_image(buf, img_id, what == "i")
       end
       return
     end
     if what == "p" then
-      local key = ("%s:%s"):format(ctrl.i or "", ctrl.p or "")
+      local key = "p:" .. tostring(ctrl.p or "")
       local pid = s.pids[key]
       if pid then
-        render.del_placement(buf, pid)
+        -- lowercase: placement only, the pixels stay
+        render.del_placement(buf, pid, true)
         s.pids[key] = nil
+      end
+      return
+    end
+    if what == "c" or what == "C" then
+      -- delete the images intersecting the cursor cell (kitty d=c / d=C)
+      local line, col = data.cursor[1], data.cursor[2]
+      local hit = {}
+      for pid, p in pairs(render.placements[buf] or {}) do
+        if
+          line >= p.line
+          and line <= p.line + p.height - 1
+          and col >= p.col
+          and col <= p.col + p.width - 1
+        then
+          hit[#hit + 1] = pid
+        end
+      end
+      for _, pid in ipairs(hit) do
+        local p = render.placements[buf][pid]
+        local img = p and p.img
+        log.debug(("delete d=%s at %d,%d: pid=%d"):format(what, line, col, pid))
+        render.del_placement(buf, pid, what == "c")
+        if what == "C" and img then
+          render.forget(img)
+        end
       end
       return
     end
