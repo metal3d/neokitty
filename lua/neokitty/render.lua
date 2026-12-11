@@ -657,7 +657,8 @@ end
 --- Remove a placement (and its image, if it was the last user).
 ---@param buf integer
 ---@param pid? integer
-function M.del_placement(buf, pid)
+---@param keep_data? boolean keep the pixels in the terminal
+function M.del_placement(buf, pid, keep_data)
   local pls = M.placements[buf]
   if not pls then
     return
@@ -676,7 +677,7 @@ function M.del_placement(buf, pid)
       pcall(vim.api.nvim_del_namespace, p.ns)
     end
     local img = M.images[p.img]
-    kitty.delete(img and img.outer or p.img)
+    kitty.delete(img and img.outer or p.img, keep_data)
   end
   if pid then
     local p = pls[pid]
@@ -709,7 +710,7 @@ end
 --- Delete an image and every placement using it.
 ---@param buf integer
 ---@param img_id? integer
-function M.del_image(buf, img_id)
+function M.del_image(buf, img_id, keep_data)
   local pls = M.placements[buf] or {}
   for pid, p in pairs(pls) do
     if not img_id or p.img == img_id then
@@ -723,12 +724,14 @@ function M.del_image(buf, img_id)
   if img_id then
     local img = M.images[img_id]
     if img then
-      kitty.delete(img.outer)
-      if img.path then
-        pcall(uv.fs_unlink, img.path)
+      kitty.delete(img.outer, keep_data)
+      if not keep_data then
+        if img.path then
+          pcall(uv.fs_unlink, img.path)
+        end
+        M.images[img_id] = nil
       end
     end
-    M.images[img_id] = nil
   end
 end
 
