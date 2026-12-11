@@ -103,6 +103,8 @@ require("neokitty").setup({
   zindex = 1,        -- images are drawn above text (required: bgs would hide them)
   refresh_ms = 250,  -- placement refresh interval
   answer_queries = true, -- answered by the shim when it is in use
+  transfer = "auto", -- "file" (t=f), "inline" (t=d) or "auto" (inline over ssh)
+  placeholders = nil, -- true/false, nil = detect ghostty/kitty (and ssh)
   use_shim = true,   -- wrap terminals spawned by :Neokitty term
   shim = nil,        -- path override, default: $PATH, ~/.local/bin, data dir
   auto_download = true, -- fetch the release binary when the shim is missing
@@ -180,7 +182,7 @@ Caveats:
 | --- | --- |
 | `a=t` / `a=T` (PNG, RGB, RGBA) | ✅ |
 | `t=d` (inline data), `t=f`/`t=t` (file / temp file) | ✅ |
-| `t=s` (shared memory, video) | ✅ |
+| `t=s` (shared memory, video) | ✅ (copied inline when the terminal is remote) |
 | chunked transmissions (`m=1`) | ✅ |
 | `a=p` (place at cursor), `a=d` (delete) | ✅ |
 | capability queries (`a=q`) | ✅ |
@@ -193,6 +195,28 @@ Caveats:
 | unicode placeholders (`U=1`) | ❌ |
 | animations (`a=f`, `a=a`) | forwarded (the host terminal plays them) |
 | sixel / iTerm2 protocols | ❌ |
+
+## Over SSH
+
+The terminal reads `t=f` (file) and `t=s` (shared memory) payloads itself, on
+its own machine. Over SSH those paths do not exist on the terminal's side, so
+images are sent **inline** (`t=d`) instead: this is the `transfer = "auto"`
+default, which switches to inline as soon as an SSH session is detected
+(`SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`). Force it with
+`transfer = "inline"`, or back to files with `transfer = "file"`.
+
+Over SSH, `TERM_PROGRAM` is usually not forwarded either, so the plugin cannot
+tell whether the terminal on the other side supports unicode placeholders. It
+assumes it does: placeholders scroll and crop with the text, while direct
+placements vanish as soon as the image is not entirely inside the window. If
+your terminal displays images but does not support placeholders (wezterm,
+iTerm2), set `placeholders = false` (images will only show while they fit on
+screen). Inside tmux, `TERM_PROGRAM` is `tmux` and the option falls back to
+direct placements: tmux does not forward the placeholder colours.
+
+The shim also stops advertising file transmission when the path cannot be read
+on its host, so clients (viu, chafa, …) fall back to inline data on their own
+when they run behind an SSH connection.
 
 ## How images are anchored
 

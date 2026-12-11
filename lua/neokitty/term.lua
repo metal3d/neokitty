@@ -71,9 +71,17 @@ local AUTO_GAP_MS = 3000
 ---@param buf integer
 ---@param frame table
 local function clean_auto(buf, frame)
-  log.debug(("animation done pid=%d frames=%d"):format(frame.pid, frame.count or 0))
-  render.del_placement(buf, frame.pid)
-  render.forget(frame.img)
+  -- every placement the animation ever created (a drifting anchor can leave a
+  -- first frame behind) must go, otherwise the refresh timer re-emits it and
+  -- the image comes back seconds later
+  local pids = frame.pids or { [frame.pid] = frame.img }
+  log.debug(("animation done pids=%d frames=%d"):format(vim.tbl_count(pids), frame.count or 0))
+  for pid, img in pairs(pids) do
+    render.del_placement(buf, pid)
+    if img then
+      render.forget(img)
+    end
+  end
   vim.schedule(function()
     if vim.api.nvim_buf_is_valid(buf) then
       pcall(vim.cmd, "redraw!")
@@ -103,7 +111,7 @@ end
 ---@param ctrl table<string,string>
 ---@param img_id integer
 ---@param cursor {[1]:integer,[2]:integer}
----@param mode "inline"|"direct"
+---@param mode "inline"|"direct"|"auto"
 local function place(buf, ctrl, img_id, cursor, mode)
   local img = render.images[img_id]
   local width, height = render.cells(img, ctrl)
@@ -123,12 +131,21 @@ local function place(buf, ctrl, img_id, cursor, mode)
     and now - frame.at < AUTO_GAP_MS
     and frame.width == width
     and frame.height == height
-    and math.abs(line - frame.line) <= 1
+    -- a drifting anchor (the grid can move a little around an image that
+    -- reaches an edge) must not split one animation into several placements
+    and math.abs(line - frame.line) <= 3
   if frame and not burst and frame.count >= 2 then
     -- the previous animation is over: drop it, the shell has moved on
     clean_auto(buf, frame)
     s.auto_frame = nil
     frame = nil
+  end
+  if mode == "auto" then
+    -- Still image or animation: placeholders scroll and crop like the text,
+    -- while a direct placement disappears as soon as the image is not entirely
+    -- inside the window (viu often draws near the bottom). The animation gets
+    -- a fresh image id per frame, so the cells are repainted.
+    mode = "inline"
   end
   local pid
   if burst then
@@ -198,13 +215,26 @@ local function place(buf, ctrl, img_id, cursor, mode)
 
   render.set_placement(buf, pid, placement)
   render.draw(buf, true, prefix)
+  if mode == "inline" then
+    -- The shim advances the cursor *after* this request, and when the image
+    -- does not fit below the cursor that advance scrolls the buffer and
+    -- creates the missing lines. Re-render once they exist, otherwise only the
+    -- first row of placeholders is painted until the periodic forced redraw.
+    vim.defer_fn(function()
+      if vim.api.nvim_buf_is_valid(buf) then
+        render.draw(buf, true)
+      end
+    end, 80)
+  end
   if prev and prev.img ~= img_id then
     render.forget(prev.img)
   end
-  log.debug(("place img=%d pid=%d at %d,%d (%dx%d) images=%d"):format(
-    img_id, pid, line, col, width, height, vim.tbl_count(render.images)
+  log.debug(("place img=%d pid=%d %s at %d,%d (%dx%d) images=%d"):format(
+    img_id, pid, mode, line, col, width, height, vim.tbl_count(render.images)
   ))
   if ctrl._auto then
+    local pids = (frame and burst and frame.pids) or {}
+    pids[pid] = img_id
     local count = (frame and burst and frame.count or 0) + 1
     local gen = (frame and burst and frame.gen or 0) + 1
     s.auto_frame = {
@@ -217,6 +247,7 @@ local function place(buf, ctrl, img_id, cursor, mode)
       at = now,
       count = count,
       gen = gen,
+      pids = pids,
     }
     watch_auto(buf, s, gen)
   end
@@ -230,6 +261,16 @@ local function on_sequence(buf, chan, data)
   local action = ctrl.a
   local s = state(buf)
   local cfg = require("neokitty").config
+
+  if ctrl.x == "nkclear" then
+    -- the program cleared the screen (clear(1), alt-screen switch): kitty
+    -- requires the images to go with it
+    log.debug("clear from the program")
+    s.auto_frame = nil
+    s.pending = nil -- a chunked upload in flight is aborted by the clear
+    render.clear(buf)
+    return
+  end
 
   -- chunked transmission: only the first chunk carries the control data.
   -- Shared memory payloads (`t=s`, mpv) are complete despite mpv setting m=1.
@@ -287,13 +328,18 @@ local function on_sequence(buf, chan, data)
       end
     end
     if action == "T" and ctrl.U ~= "1" then
-      -- C=1: the client owns the layout (mpv draws frame by frame), so place
-      -- directly; otherwise this is an inline display and placeholders are
-      -- better (they scroll and crop natively). Frames without an image id
-      -- (viu's animated GIFs) are also placed directly: they are replaced
-      -- several times per second and must not linger as placeholder cells.
-      local direct = ctrl.C == "1" or ctrl._auto
-      place(buf, ctrl, img_id, data.cursor, direct and "direct" or "inline")
+      -- C=1: the client owns the layout (mpv draws frame by frame) and the
+      -- placement is direct. Frames without an image id (viuer/viu) are
+      -- decided in place(): a still image uses placeholders (it scrolls and is
+      -- cropped natively), a burst of frames is an animation and is placed
+      -- directly, pinned so the frames replace each other.
+      local mode = "inline"
+      if ctrl.C == "1" then
+        mode = "direct"
+      elseif ctrl._auto then
+        mode = "auto"
+      end
+      place(buf, ctrl, img_id, data.cursor, mode)
     end
     -- Stay quiet on success: several clients (viuer, chafa, ...) do not
     -- drain the reply and print it as garbage. Errors are reported instead.

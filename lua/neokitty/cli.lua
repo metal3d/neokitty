@@ -74,9 +74,12 @@ function M.run(args)
     for _, pls in pairs(render.placements) do
       placements = placements + vim.tbl_count(pls)
     end
-    out(("neokitty: host=%s shim=%s images=%d placements=%d cell=%dx%d"):format(
+    out(("neokitty: host=%s term=%s shim=%s transfer=%s placeholders=%s images=%d placements=%d cell=%dx%d"):format(
       vim.env.TERM_PROGRAM or "?",
+      vim.env.TERM or "?",
       tostring(nk.shim_path()),
+      render.remote() and "inline" or "file",
+      render.placeholders() and "yes" or "no",
       images,
       placements,
       render.cell_size().width,
@@ -91,6 +94,9 @@ function M.run(args)
     "",
     ("- host terminal: `%s` (%s)"):format(vim.env.TERM_PROGRAM or "?", vim.env.TERM or "?"),
     ("- kitty graphics protocol: %s"):format(require("neokitty.kitty").supported() and "yes" or "no"),
+    ("- ssh: %s"):format(vim.env.SSH_CONNECTION or vim.env.SSH_TTY or vim.env.SSH_CLIENT or "no"),
+    ("- transfer: %s"):format(render.remote() and "inline (terminal on another host)" or "file"),
+    ("- placeholders: %s"):format(render.placeholders() and "yes" or "no (direct placement)"),
     ("- shim: `%s`"):format(nk.shim_path() or "not found"),
     ("- cell size: %d x %d px"):format(render.cell_size().width, render.cell_size().height),
     ("- images: %d"):format(vim.tbl_count(render.images)),
