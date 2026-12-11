@@ -17,6 +17,7 @@ fmt:
 
 test:
 	go vet ./...
+	go test ./...
 	nvim --headless --clean -u tests/minimal.lua -c "lua require('tests.run')" -c "qa!"
 
 # Regenerate CHANGELOG.md from the conventional commits (needs git-cliff).

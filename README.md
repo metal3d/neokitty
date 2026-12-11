@@ -189,6 +189,7 @@ Caveats:
 | scrolling / cropping | ✅ native (unicode placeholders, ghostty/kitty) |
 | scrolling / cropping (wezterm) | image hidden until fully visible |
 | video frames (`a=T` per frame, `C=1`, mpv) | ✅ |
+| animated GIF frames (`a=T` per frame, no id, `viu`) | ✅ |
 | unicode placeholders (`U=1`) | ❌ |
 | animations (`a=f`, `a=a`) | forwarded (the host terminal plays them) |
 | sixel / iTerm2 protocols | ❌ |
@@ -256,11 +257,17 @@ re-placed in between — no flicker, and the terminal does not accumulate frames
   move, but supported).
 - The cost is one pty round trip per frame through Lua; a video in a side window
   is fine, do not expect 60 fps full screen at 4K.
-- Animated **GIFs** (e.g. `viu`) do not animate properly yet: they re-send a full
-  `a=T` image per frame, and each one advances the cursor, so the frames stack
-  instead of replacing each other. Kitkat's native animation frames (`a=f` +
-  `a=a`) are forwarded as-is, though: clients that use them (`timg`, `kitten
-  icat`) animate if the host terminal implements them — `viu` does not.
+- Animated **GIFs** (`viu`) resend a complete image per frame, without an image
+  id. A burst of such frames is treated as one animation, pinned to the cell of
+  its first frame (viu rewinds the cursor between frames; following it made the
+  frames drift into stripes), and placed directly rather than as placeholder
+  cells, so it stops covering the terminal text once it is over. Every frame
+  gets a new terminal image id (re-transmitting under the same id does not
+  repaint everywhere), the previous one is deleted in the same write, and the
+  whole burst is removed after 3 seconds without a new frame — with a repaint,
+  so the shell text underneath shows again. Kitkat's native animation frames
+  (`a=f` + `a=a`) are forwarded as-is for clients that use them (`timg`, `kitten
+  icat`).
 - Frames are kept in a small sliding window (6 generations, fewer for big
   images) and freed as new ones arrive, so the terminal never holds the whole
   video. When the player stops — it unlinks its shared memory object — the
