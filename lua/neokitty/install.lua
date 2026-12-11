@@ -4,9 +4,12 @@
 -- viuer, chafa… send, and it advances the cursor over `a=T` images. Neovim
 -- cannot do either from Lua, hence a small native binary.
 --
--- It is stored next to the other plugin data:
---   stdpath("data")/neokitty/bin/neokitty-shim
--- so it follows the editor installation and needs no root access.
+-- Where it lives:
+--   - plugin managers install plugins under stdpath("data")/lazy or
+--     stdpath("data")/site/pack: the binary then goes to <plugin>/bin, so
+--     `:Lazy clean` (or removing the plugin) takes it away with the plugin;
+--   - otherwise (a `dir = …` checkout in development, a read-only plugin
+--     directory) it falls back to stdpath("data")/neokitty/bin.
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -16,8 +19,38 @@ M.binary = "neokitty-shim"
 M._tried = false
 
 ---@return string
+local function plugin_root()
+  return vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h:h")
+end
+
+--- Is the plugin directory managed by a plugin manager (and writable)?
+---@param root string
+---@return boolean
+local function managed(root)
+  local abs = vim.fn.fnamemodify(root, ":p"):gsub("/$", "")
+  for _, base in ipairs({
+    vim.fn.stdpath("data") .. "/lazy/",
+    vim.fn.stdpath("data") .. "/site/pack/",
+  }) do
+    if vim.startswith(abs .. "/", vim.fn.fnamemodify(base, ":p")) then
+      return vim.fn.filewritable(root) >= 1
+    end
+  end
+  return false
+end
+
+--- Directory holding the binary.
+---@return string
 function M.bin_dir()
-  return vim.fn.stdpath("data") .. "/neokitty/bin"
+  local cfg = require("neokitty").config
+  if cfg.bin_dir then
+    return cfg.bin_dir
+  end
+  local root = plugin_root()
+  if managed(root) then
+    return vim.fn.fnamemodify(root .. "/bin", ":p"):gsub("/$", "")
+  end
+  return vim.fn.fnamemodify(vim.fn.stdpath("data") .. "/neokitty/bin", ":p"):gsub("/$", "")
 end
 
 ---@return string
@@ -78,6 +111,17 @@ function M.url()
     return ("https://github.com/%s/releases/download/%s/%s"):format(M.repo, tag, asset)
   end
   return ("https://github.com/%s/releases/latest/download/%s"):format(M.repo, asset)
+end
+
+--- Turn on the shell override once the shim is available.
+local function after_install()
+  local nk = require("neokitty")
+  if nk.config.use_shim and nk.config.override_all_terminals then
+    local shell = require("neokitty.shell")
+    if not shell.enabled() then
+      shell.enable()
+    end
+  end
 end
 
 ---@return string?
@@ -143,6 +187,7 @@ function M.download(cb)
       return fail("downloaded file is not executable")
     end
     vim.notify("[neokitty] neokitty-shim installed in " .. M.bin_path(), vim.log.levels.INFO)
+    after_install()
     if cb then
       cb(true)
     end
@@ -153,7 +198,14 @@ end
 ---@param opts? {force?: boolean}
 function M.ensure(opts)
   opts = opts or {}
+  if not opts.force then
+    local migrated = M.migrate()
+    if migrated then
+      vim.notify(("[neokitty] %s"):format(migrated), vim.log.levels.INFO)
+    end
+  end
   if M.present() and not opts.force then
+    after_install()
     return
   end
   local nk = require("neokitty")

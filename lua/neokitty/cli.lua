@@ -33,6 +33,24 @@ function M.run(args)
     return
   end
 
+  if sub == "shell" then
+    local shell = require("neokitty.shell")
+    local arg = args.fargs[2]
+    if arg == "on" or arg == "enable" then
+      out(shell.enable() and "neokitty: shell override enabled" or "neokitty: cannot enable the shell override")
+    elseif arg == "off" or arg == "disable" then
+      shell.disable()
+      out("neokitty: shell override disabled, shell = " .. vim.o.shell)
+    else
+      out(("neokitty: shell override %s (shell = %s, wrapper = %s)"):format(
+        shell.enabled() and "on" or "off",
+        vim.o.shell,
+        shell.wrapper_path()
+      ))
+    end
+    return
+  end
+
   if sub == "clear" then
     render.del_placement(vim.api.nvim_get_current_buf())
     out("neokitty: placements cleared")

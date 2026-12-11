@@ -106,6 +106,8 @@ require("neokitty").setup({
   use_shim = true,   -- wrap terminals spawned by :Neokitty term
   shim = nil,        -- path override, default: $PATH, ~/.local/bin, data dir
   auto_download = true, -- fetch the release binary when the shim is missing
+  bin_dir = nil,     -- where the shim goes (default: see below)
+  override_all_terminals = false, -- wrap every terminal running 'shell' (see below)
   debug = false,     -- NEOKITTY_LOG=1 (or "-" for stderr) to trace
 })
 ```
@@ -126,6 +128,51 @@ if shim then
 end
 vim.fn.jobstart(argv, { term = true, env = nk.term_env() })
 ```
+
+## Every terminal (`override_all_terminals`)
+
+Set `override_all_terminals = true` and *every* terminal that runs your shell
+goes through the shim: `:terminal` without a command, LazyVim's `<C-/>`,
+snacks' terminals, toggleterm, … No keymap to change.
+
+```lua
+require("neokitty").setup({ override_all_terminals = true })
+```
+
+Neovim has no hook to wrap the argv of `:terminal` (the job is already running
+when `TermOpen` fires), so the plugin uses the only global lever: `'shell'`. It
+writes a tiny wrapper next to the shim and points `'shell'` at it:
+
+```sh
+#!/bin/sh
+SHIM="…/bin/neokitty-shim"
+REAL="…/zsh"
+CELL="10x21"
+# The shim may be gone (plugin removed): fall back to the real shell.
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ -x "$SHIM" ]; then
+  exec "$SHIM" --cell "$CELL" -- "$REAL"   # interactive shell → shim
+fi
+exec "$REAL" "$@"                          # `shell -c cmd` → unchanged
+```
+
+Toggling at runtime, without restarting:
+
+```vim
+:Neokitty shell on      " write the wrapper and point 'shell' at it
+:Neokitty shell off     " restore the previous 'shell'
+:Neokitty shell         " show the current state
+```
+
+Caveats:
+
+- `'shell'` is global: `:!`, `:r !` and `system()` go through the wrapper too.
+  They are forwarded verbatim to the real shell (`-c …`), so behaviour is
+  unchanged — one extra `sh` process per command.
+- An explicit command is not wrapped (`:terminal viu img.png`), and neither is a
+  shell started with arguments (`{ vim.o.shell, "-l" }`): the wrapper passes
+  those to the real shell.
+- If another plugin changes `'shell'` afterwards, run `:Neokitty shell on` again.
+- The cell size is baked into the wrapper; it is refreshed on `VimResized`.
 
 ## What works
 

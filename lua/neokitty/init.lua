@@ -13,13 +13,20 @@ M.defaults = {
   -- Answer kitty capability queries ourselves. Disabled automatically when the
   -- pty shim (`neokitty-shim`) is in use, since the shim already answers them.
   answer_queries = true,
-  -- Where images are stored before being handed to the host terminal.
+  -- Where downloaded images are cached before being handed to the terminal.
   cache_dir = nil, ---@type string?
+  -- Where the shim is installed (default: the plugin dir when it is managed by
+  -- a plugin manager, stdpath("data")/neokitty/bin otherwise).
+  bin_dir = nil, ---@type string?
   -- Path of the `neokitty-shim` helper (default: $PATH, ~/.local/bin, then
   -- `stdpath("data")/neokitty/bin`, where it is downloaded).
   shim = nil, ---@type string?
   -- Download the shim from the GitHub release when it cannot be found.
   auto_download = true,
+  -- Route *every* terminal that runs the default shell through the shim, by
+  -- pointing 'shell' at a small wrapper (`:terminal`, snacks, toggleterm, …).
+  -- Explicit commands (`:terminal viu img.png`, `shell -c …`) are untouched.
+  override_all_terminals = false,
   -- Use the shim when spawning terminals from |:Neokitty term|.
   use_shim = true,
   debug = false,
@@ -45,6 +52,16 @@ function M.setup(opts)
   if M.config.use_shim and M.config.auto_download then
     vim.schedule(function()
       require("neokitty.install").ensure()
+    end)
+  end
+  if M.config.use_shim and M.config.override_all_terminals then
+    vim.schedule(function()
+      -- with auto_download the shim may still be downloading: the installer
+      -- enables the override once it is in place (see install.after_install)
+      local install = require("neokitty.install")
+      if install.present() or not M.config.auto_download then
+        require("neokitty.shell").enable()
+      end
     end)
   end
 end
@@ -119,6 +136,7 @@ function M.terminal(cmd, opts)
   if type(cmd) == "string" then
     cmd = { vim.o.shell, "-c", cmd }
   end
+  local is_default_shell = cmd == nil or (type(cmd) == "table" and #cmd == 1 and cmd[1] == vim.o.shell)
   cmd = cmd or { vim.o.shell }
 
   local env = M.term_env()
@@ -127,6 +145,12 @@ function M.terminal(cmd, opts)
   end
 
   local shim = M.config.use_shim and M.shim_path() or nil
+  -- `override_all_terminals` already points 'shell' at the shim wrapper: do not
+  -- stack a second pty proxy around it (that would answer twice and advance the
+  -- cursor twice).
+  if shim and is_default_shell and require("neokitty.shell").enabled() then
+    shim = nil
+  end
   if shim then
     local cell = require("neokitty.render").cell_size()
     cmd = vim.list_extend(
