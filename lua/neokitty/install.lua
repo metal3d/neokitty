@@ -194,6 +194,95 @@ function M.download(cb)
   end))
 end
 
+--- Remove everything neokitty installed: the shell override, the shim and the
+--- image cache. The plugin itself is removed by the plugin manager (`:Lazy`
+--- → Clean, `:packdel`…).
+---@return string[] removed directories
+function M.uninstall()
+  require("neokitty.shell").disable()
+
+  local data = require("neokitty.shell").wrapper_dir()
+  local cache = vim.fn.stdpath("cache") .. "/neokitty"
+  local bin = M.bin_dir()
+
+  -- a symlink dropped in ~/.local/bin by a manual `make install`
+  local link = vim.fn.expand("~/.local/bin/" .. M.binary)
+  local target = uv.fs_readlink(link)
+  if target and vim.startswith(vim.fn.fnamemodify(target, ":p"), vim.fn.fnamemodify(data, ":p")) then
+    pcall(uv.fs_unlink, link)
+  end
+
+  -- `bin` usually lives inside the wrapper directory: report the outermost one
+  local dirs = { bin, data, cache, vim.fn.stdpath("data") .. "/neokitty" }
+  local outer = {}
+  for _, dir in ipairs(dirs) do
+    local nested = false
+    for _, other in ipairs(dirs) do
+      if other ~= dir and vim.startswith(dir .. "/", other .. "/") then
+        nested = true
+      end
+    end
+    if not nested and not vim.tbl_contains(outer, dir) then
+      outer[#outer + 1] = dir
+    end
+  end
+
+  local removed = {}
+  for _, dir in ipairs(outer) do
+    if vim.fn.isdirectory(dir) == 1 then
+      vim.fn.delete(dir, "rf")
+      removed[#removed + 1] = dir
+    end
+  end
+  return removed
+end
+
+--- Move artifacts left by an older version (shim and wrapper were both in
+--- `stdpath("data")/neokitty/bin`) to their current location.
+---@return string? message what was done, nil when there was nothing to do
+function M.migrate()
+  local legacy = vim.fn.fnamemodify(vim.fn.stdpath("data") .. "/neokitty/bin", ":p"):gsub("/$", "")
+  local target_dir = M.bin_dir()
+  local message ---@type string?
+
+  -- wrappers from the previous layouts (`<data>/neokitty/shell`, and the very
+  -- first one in `<data>/neokitty/bin/shell`) are regenerated on start
+  local current_wrapper = vim.fn.fnamemodify(require("neokitty.shell").wrapper_path(), ":p")
+  for _, old in ipairs({ legacy .. "/shell", vim.fn.stdpath("data") .. "/neokitty/shell" }) do
+    if vim.fn.fnamemodify(old, ":p") ~= current_wrapper then
+      pcall(uv.fs_unlink, old)
+    end
+  end
+
+  if legacy == target_dir then
+    return message
+  end
+
+  local old_shim = legacy .. "/" .. M.binary
+  if vim.fn.filereadable(old_shim) == 1 then
+    if vim.fn.filereadable(M.bin_path()) == 1 then
+      -- already re-downloaded at the new place: drop the duplicate
+      pcall(uv.fs_unlink, old_shim)
+      message = ("removed a duplicate neokitty-shim from %s"):format(legacy)
+    else
+      vim.fn.mkdir(target_dir, "p")
+      if not uv.fs_rename(old_shim, M.bin_path()) then
+        -- cross-device or permission problem: leave it, `ensure` will download
+        vim.notify(
+          "[neokitty] could not move " .. old_shim .. " to " .. M.bin_path(),
+          vim.log.levels.WARN
+        )
+        return nil
+      end
+      message = ("moved neokitty-shim to %s"):format(M.bin_path())
+    end
+  end
+
+  -- remove the legacy directory when it is now empty
+  pcall(uv.fs_rmdir, legacy)
+  return message
+end
+
 --- Download the shim when it cannot be found anywhere (once per session).
 ---@param opts? {force?: boolean}
 function M.ensure(opts)

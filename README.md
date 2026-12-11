@@ -235,6 +235,40 @@ The two missing pieces are small and already tracked upstream
 With those, `neokitty.nvim` becomes a thin consumer of `vim.ui.img` and the
 shim is no longer needed.
 
+## Uninstall
+
+Everything the plugin installs — `neokitty-shim` and the `'shell'` wrapper —
+lives in a single directory: `<plugin>/bin` when the plugin is managed by a
+plugin manager, `stdpath("data")/neokitty/bin` otherwise (see below). So:
+
+- **managed install** (`:Lazy`, `pack`): remove the plugin and run `:Lazy` →
+  Clean. The shim and the wrapper are inside the plugin directory, so both go
+  away with it;
+- **checkout or read-only plugin directory**: run `:Neokitty uninstall`, which
+  restores the previous `'shell'` and deletes the binary, the wrapper and the
+  cached images.
+
+Only `stdpath("cache")/neokitty` (decoded images) can outlive a managed install;
+`:Neokitty uninstall` removes it too.
+
+A disabled plugin never touches `'shell'` either: the override is applied at
+startup by `setup()` only, and `'shell'` itself is not persisted.
+
+### Where the files go
+
+- **`neokitty-shim`** — in `<plugin>/bin` when the plugin is managed by a plugin
+  manager (`stdpath("data")/lazy/…`, `stdpath("data")/site/pack/…`). A
+  `dir = …` checkout or a read-only plugin directory falls back to
+  `stdpath("data")/neokitty/bin`.
+- **the `'shell'` wrapper** — next to the shim (`bin/shell`), so it goes away
+  with the plugin too. If it disappears while a session still has `'shell'`
+  pointing at it, a `CursorHold` guard puts the real shell back (and the wrapper
+  itself falls back when only the shim is missing).
+- **cached images** — `stdpath("cache")/neokitty`.
+
+Upgrading from an older layout moves the shim in place and drops the stale
+wrapper on the next start, with a notification when something actually moved.
+
 ## Release
 
 Pushing a tag builds the shim for `linux/amd64`, `linux/arm64`, `darwin/amd64`

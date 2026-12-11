@@ -51,6 +51,17 @@ function M.run(args)
     return
   end
 
+  if sub == "uninstall" then
+    local removed = require("neokitty.install").uninstall()
+    if #removed == 0 then
+      out("neokitty: nothing to remove")
+    else
+      out("neokitty: removed " .. table.concat(removed, ", "))
+    end
+    out("neokitty: shell = " .. vim.o.shell .. " — remove the plugin with your plugin manager")
+    return
+  end
+
   if sub == "clear" then
     render.del_placement(vim.api.nvim_get_current_buf())
     out("neokitty: placements cleared")
