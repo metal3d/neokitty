@@ -1,6 +1,8 @@
 -- Minimal logger for neokitty.
 local M = {}
 
+local uv = vim.uv or vim.loop
+
 local ns = vim.api.nvim_create_namespace("neokitty.log")
 
 ---@param msg string
@@ -14,10 +16,10 @@ function M.debug(msg)
     return
   end
   if path then
-    local fd = (vim.uv or vim.loop).fs_open(path, "a", 420)
+    local fd = uv.fs_open(path, "a", 420)
     if fd then
-      (vim.uv or vim.loop).fs_write(fd, ("%s\n"):format(msg), -1)
-      (vim.uv or vim.loop).fs_close(fd)
+      uv.fs_write(fd, ("%s\n"):format(msg), -1)
+      uv.fs_close(fd)
     end
   end
 end
