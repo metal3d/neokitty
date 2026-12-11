@@ -180,6 +180,7 @@ Caveats:
 | --- | --- |
 | `a=t` / `a=T` (PNG, RGB, RGBA) | ✅ |
 | `t=d` (inline data), `t=f`/`t=t` (file / temp file) | ✅ |
+| `t=s` (shared memory, video) | ✅ |
 | chunked transmissions (`m=1`) | ✅ |
 | `a=p` (place at cursor), `a=d` (delete) | ✅ |
 | capability queries (`a=q`) | ✅ |
@@ -187,6 +188,7 @@ Caveats:
 | cursor advance after `a=T` | ✅ (shim) |
 | scrolling / cropping | ✅ native (unicode placeholders, ghostty/kitty) |
 | scrolling / cropping (wezterm) | image hidden until fully visible |
+| video frames (`a=T` per frame, `C=1`, mpv) | ✅ |
 | unicode placeholders (`U=1`) | ❌ |
 | animations (`a=f`, `a=a`) | ❌ |
 | sixel / iTerm2 protocols | ❌ |
@@ -234,6 +236,31 @@ The two missing pieces are small and already tracked upstream
 
 With those, `neokitty.nvim` becomes a thin consumer of `vim.ui.img` and the
 shim is no longer needed.
+
+## Video (`mpv`)
+
+`mpv`'s kitty output works as-is:
+
+```sh
+mpv --profile=sw-fast --vo=kitty --vo-kitty-use-shm=yes --really-quiet video.mp4
+```
+
+mpv sends every frame as a single `a=T` (transmit + display) reading from a
+POSIX shared memory object (`t=s`), at the cursor, with `C=1`. The plugin
+forwards that sequence untouched at the matching cell: the terminal assigns the
+image id, draws the new frame over the previous one, and nothing is deleted or
+re-placed in between — no flicker, and the terminal does not accumulate frames.
+
+- Shared memory only works with a **local** terminal. Over SSH, drop
+  `--vo-kitty-use-shm=yes`: mpv then sends the frames inline (much more data to
+  move, but supported).
+- The cost is one pty round trip per frame through Lua; a video in a side window
+  is fine, do not expect 60 fps full screen at 4K.
+- Frames are kept in a small sliding window (6 generations, fewer for big
+  images) and freed as new ones arrive, so the terminal never holds the whole
+  video. When the player stops — it unlinks its shared memory object — the
+  remaining frames are deleted and the terminal is repainted; mpv's own `a=d`
+  is only sent once, at startup, so it cannot be relied upon.
 
 ## Uninstall
 

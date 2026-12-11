@@ -24,12 +24,27 @@ local function state(buf)
   return s
 end
 
+--- Identifier of a placement.
+---
+--- When the client names it (`p=`), that name is the identity. When it does not
+--- (mpv sends a new image on every frame, without ids), the anchor cell is: a
+--- new frame at the same spot replaces the previous one instead of piling up
+--- images in the terminal.
 ---@param buf integer
 ---@param s neokitty.BufState
 ---@param ctrl table<string,string>
+---@param line integer
+---@param col integer
 ---@return integer
-local function placement_id(buf, s, ctrl)
-  local key = ("%s:%s"):format(ctrl.i or "", ctrl.p or "")
+local function placement_id(buf, s, ctrl, line, col)
+  local key
+  if ctrl.p then
+    key = "p:" .. ctrl.p
+  elseif ctrl.i and not ctrl._auto then
+    key = "i:" .. ctrl.i
+  else
+    key = ("a:%d:%d"):format(line, col)
+  end
   local pid = s.pids[key]
   if not pid then
     s.counter = s.counter + 1
@@ -47,13 +62,36 @@ end
 local function place(buf, ctrl, img_id, cursor, mode)
   local img = render.images[img_id]
   local width, height = render.cells(img, ctrl)
-  local s = state(buf)
-  local pid = placement_id(buf, s, ctrl)
   local line, col = cursor[1], cursor[2]
   if not line or line <= 0 then
     return
   end
-  render.set_placement(buf, pid, {
+  local s = state(buf)
+  local pid = placement_id(buf, s, ctrl, line, col)
+  local prev = render.placements[buf] and render.placements[buf][pid]
+  -- Video (mpv) sends a new image at the same anchor on every frame. Keep the
+  -- terminal image id and replace its data, then re-place it: no delete is
+  -- emitted, so the terminal never paints a frame with the image missing (that
+  -- was the flicker), and memory stays flat.
+  if prev and mode == "direct" and prev.img ~= img_id then
+    local old = render.images[prev.img]
+    local new = render.images[img_id]
+    if old and new and old.width == new.width and old.height == new.height then
+      new.outer = old.outer
+      prev.img = img_id
+      render.forget(old.id)
+      render.ensure_transmitted(new)
+      log.debug(("update img=%d pid=%d (outer=%d)"):format(img_id, pid, new.outer))
+    end
+  end
+
+  local prefix = ""
+  if prev and prev.img ~= img_id then
+    local old = render.images[prev.img]
+    prefix = kitty.seq({ a = "d", d = "i", i = old and old.outer or prev.img, q = 2 })
+  end
+
+  local placement = {
     img = img_id,
     pid = pid,
     buf = buf,
@@ -63,9 +101,35 @@ local function place(buf, ctrl, img_id, cursor, mode)
     height = height,
     zindex = render.map_z(ctrl.z),
     mode = mode,
-  })
-  render.draw(buf, true)
-  log.debug(("place img=%d pid=%d at %d,%d (%dx%d)"):format(img_id, pid, line, col, width, height))
+  }
+  -- Video frames: forward the client's own transmit+display, at its cell. The
+  -- terminal assigns the image id and covers the previous frame; nothing is
+  -- deleted or re-placed, which is what keeps the picture stable.
+  if mode == "direct" and img and img.shm then
+    placement.raw = true
+    placement.shm = img.shm
+    placement.frame_outer = img.outer
+    placement.frames = prev and prev.frames
+    render.set_placement(buf, pid, placement)
+    if render.forward_frame(buf, placement, ctrl, img.shm) then
+      render.forget(img_id)
+      if prev and prev.img ~= img_id then
+        render.forget(prev.img)
+      end
+      log.debug(("frame at %d,%d %sx%s"):format(line, col, tostring(ctrl.s), tostring(ctrl.v)))
+      return
+    end
+    render.placements[buf][pid] = nil
+  end
+
+  render.set_placement(buf, pid, placement)
+  render.draw(buf, true, prefix)
+  if prev and prev.img ~= img_id then
+    render.forget(prev.img)
+  end
+  log.debug(("place img=%d pid=%d at %d,%d (%dx%d) images=%d"):format(
+    img_id, pid, line, col, width, height, vim.tbl_count(render.images)
+  ))
 end
 
 ---@param buf integer
@@ -77,8 +141,9 @@ local function on_sequence(buf, chan, data)
   local s = state(buf)
   local cfg = require("neokitty").config
 
-  -- chunked transmission: only the first chunk carries the control data
-  if ctrl.m == "1" then
+  -- chunked transmission: only the first chunk carries the control data.
+  -- Shared memory payloads (`t=s`, mpv) are complete despite mpv setting m=1.
+  if ctrl.m == "1" and ctrl.t ~= "s" then
     if action then
       s.pending = { ctrl = ctrl, parts = { payload or "" } }
     elseif s.pending then
@@ -86,7 +151,7 @@ local function on_sequence(buf, chan, data)
     end
     return
   end
-  if ctrl.m == "0" and s.pending and not action then
+  if ctrl.m == "0" and s.pending and not action and ctrl.t ~= "s" then
     s.pending.parts[#s.pending.parts + 1] = payload or ""
     ctrl = vim.tbl_extend("force", s.pending.ctrl, ctrl)
     payload = table.concat(s.pending.parts)
@@ -109,23 +174,33 @@ local function on_sequence(buf, chan, data)
       s.counter = s.counter + 1
       img_id = s.counter
       ctrl.i = tostring(img_id)
+      ctrl._auto = true
     end
-    local bytes, err = kitty.payload(ctrl, payload)
-    if not bytes then
-      log.debug("image payload error: " .. tostring(err))
-      kitty.reply(chan, ctrl.i, (err or "ENODATA") .. ":failed to read image data")
-      return
+    if ctrl.t == "s" then
+      -- shared memory object: the host terminal reads it directly
+      local name = vim.base64.decode(payload or "")
+      render.set_shm_image(img_id, ctrl, name)
+    else
+      local bytes, err = kitty.payload(ctrl, payload)
+      if not bytes then
+        log.debug("image payload error: " .. tostring(err))
+        kitty.reply(chan, ctrl.i, (err or "ENODATA") .. ":failed to read image data")
+        return
+      end
+      if ctrl.f == nil then
+        ctrl.f = "100"
+      end
+      local img, serr = render.set_image(img_id, ctrl, bytes)
+      if not img then
+        kitty.reply(chan, ctrl.i, (serr or "ECACHE") .. ":cannot cache image")
+        return
+      end
     end
-    if ctrl.f == nil then
-      ctrl.f = "100"
-    end
-    local img, serr = render.set_image(img_id, ctrl, bytes)
-    if not img then
-      kitty.reply(chan, ctrl.i, (serr or "ECACHE") .. ":cannot cache image")
-      return
-    end
-    if action == "T" and ctrl.U ~= "1" and ctrl.C ~= "1" then
-      place(buf, ctrl, img_id, data.cursor, "inline")
+    if action == "T" and ctrl.U ~= "1" then
+      -- C=1: the client owns the layout (mpv draws frame by frame), so place
+      -- directly; otherwise this is an inline display and placeholders are
+      -- better (they scroll and crop natively).
+      place(buf, ctrl, img_id, data.cursor, ctrl.C == "1" and "direct" or "inline")
     end
     -- Stay quiet on success: several clients (viuer, chafa, ...) do not
     -- drain the reply and print it as garbage. Errors are reported instead.
@@ -148,6 +223,11 @@ local function on_sequence(buf, chan, data)
   end
 
   if action == "d" then
+    if ctrl.d == nil and ctrl.i == nil then
+      render.clear(buf)
+      kitty.emit(kitty.seq({ a = "d" }))
+      return
+    end
     local what = ctrl.d or "a"
     if what == "A" then
       for img_id, img in pairs(render.images) do

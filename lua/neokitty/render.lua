@@ -21,6 +21,7 @@ local log = require("neokitty.log")
 ---@field width? integer     pixel width
 ---@field height? integer    pixel height
 ---@field path? string       cached file holding the image bytes
+---@field shm? string        POSIX shared memory object holding the image
 ---@field transmitted? boolean
 
 ---@class neokitty.Placement
@@ -180,10 +181,41 @@ function M.set_image(img_id, ctrl, data)
   return img
 end
 
+--- Register an image stored in a shared memory object (`t=s`, used by mpv).
+--- The terminal reads it directly, nothing is copied through Lua.
+---@param img_id integer
+---@param ctrl table<string,string>
+---@param name string
+---@return neokitty.Image
+function M.set_shm_image(img_id, ctrl, name)
+  local img = image(img_id)
+  img.shm = name
+  img.format = ctrl.f or "24"
+  img.width = tonumber(ctrl.s)
+  img.height = tonumber(ctrl.v)
+  img.transmitted = nil
+  return img
+end
+
 --- Make sure the host terminal knows about this image.
 ---@param img neokitty.Image
 function M.ensure_transmitted(img)
-  if img.transmitted or not img.path then
+  if img.transmitted then
+    return
+  end
+  if img.shm then
+    local ctrl = { f = img.format }
+    if img.width then
+      ctrl.s = img.width
+    end
+    if img.height then
+      ctrl.v = img.height
+    end
+    kitty.transmit_shm(img.outer, ctrl, img.shm)
+    img.transmitted = true
+    return
+  end
+  if not img.path then
     return
   end
   local ctrl = { f = img.format }
@@ -229,7 +261,8 @@ end
 ---@param buf integer
 ---@param p neokitty.Placement
 ---@param img neokitty.Image
-local function render_placeholders(buf, p, img)
+---@param prefix? string raw sequences emitted in the same write
+local function render_placeholders(buf, p, img, prefix)
   p.ns = p.ns or vim.api.nvim_create_namespace("neokitty.img." .. p.pid)
   vim.api.nvim_buf_clear_namespace(buf, p.ns, 0, -1)
   local hl = "NeokittyImg" .. p.pid
@@ -254,7 +287,7 @@ local function render_placeholders(buf, p, img)
       hl_mode = "combine",
     })
   end
-  kitty.emit(kitty.seq({
+  kitty.emit((prefix or "") .. kitty.seq({
     a = "p",
     U = 1,
     i = img.outer,
@@ -287,6 +320,39 @@ end
 ---@param p neokitty.Placement
 ---@param win integer
 ---@return table? geometry
+--- Delete every image intersecting the placement's cell.
+---
+--- `d=P` is a cell-scoped delete: it removes the frames stacked at that spot
+--- (including the ones the sliding window could not match) without touching
+--- the images placed elsewhere in the editor.
+---@param buf integer
+---@param p neokitty.Placement
+---@return boolean sent
+function M.delete_cell(buf, p)
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if vim.api.nvim_win_is_valid(win) then
+      local row, col = M.screen_pos(win, p.line, p.col)
+      if row and col then
+        kitty.emit(kitty.seq({ a = "d", d = "P", x = col - 1, y = row - 1, q = 2 }))
+        return true
+      end
+    end
+  end
+  return false
+end
+
+--- Force a repaint of the editor grid.
+---
+--- Deleting a video frame removes its placement, but the terminal may keep the
+--- last painted pixels until the cells are painted again. Neovim only redraws
+--- damaged cells, and the video area did not change, hence `:redraw!` (once, when
+--- the video stops).
+local function redraw_soon()
+  vim.schedule(function()
+    pcall(vim.cmd, "redraw!")
+  end)
+end
+
 local function geometry(p, win)
   local info = vim.fn.getwininfo(win)[1]
   if not info or info.height <= 0 or info.width <= 0 then
@@ -310,10 +376,93 @@ local function geometry(p, win)
   }
 end
 
+--- Forward a frame exactly like the client sent it, at the client's cell.
+---
+--- Video clients (mpv) transmit+display in one go, without an image id, on
+--- every frame: the terminal assigns one and, as with mpv in a plain terminal,
+--- the newest frame covers the previous one. Re-placing or deleting here would
+--- open a window where the cell has no image (visible flicker).
+--- Frames kept alive behind the newest one before being deleted.
+---
+--- Deleting the previous frame immediately leaves the cell empty while the
+--- terminal decodes the new one (visible flicker); keeping a few generations of
+--- margin makes the deletion safe and bounds the memory. The window shrinks for
+--- big frames so the terminal never holds more than ~96 MB of them.
+local FRAME_WINDOW = 6
+local FRAME_BYTES_BUDGET = 96 * 1024 * 1024
+
+---@param ctrl table<string,string>
+---@return integer
+local function frame_window(ctrl)
+  local w = tonumber(ctrl.s) or 0
+  local h = tonumber(ctrl.v) or 0
+  local bpp = ctrl.f == "32" and 4 or 3
+  local bytes = w * h * bpp
+  if bytes <= 0 then
+    return FRAME_WINDOW
+  end
+  return math.max(3, math.min(FRAME_WINDOW, math.floor(FRAME_BYTES_BUDGET / bytes)))
+end
+
+---@param buf integer
+---@param p neokitty.Placement
+---@param ctrl table<string,string>
+---@param name string shared memory object name
+---@return boolean forwarded
+function M.forward_frame(buf, p, ctrl, name)
+  if not p.frame_outer then
+    return false
+  end
+  p.frames = p.frames or {}
+  table.insert(p.frames, p.frame_outer)
+  local kill = ""
+  if #p.frames > frame_window(ctrl) then
+    local oldest = table.remove(p.frames, 1)
+    kill = kitty.seq({ a = "d", d = "i", i = oldest, q = 2 })
+  end
+  local tab = vim.api.nvim_get_current_tabpage()
+  local forwarded = false
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab then
+      local g = geometry(p, win)
+      if g then
+        local restore = cursor_restore(win)
+        local c = {
+          a = "T",
+          t = "s",
+          f = ctrl.f or "24",
+          s = ctrl.s,
+          v = ctrl.v,
+          i = p.frame_outer,
+          C = 1,
+          q = 2,
+          m = 1,
+          c = g.cols,
+          r = g.rows,
+        }
+        kitty.emit(
+          ("\27[%d;%dH"):format(g.row, g.col)
+            .. kitty.seq(c, vim.base64.encode(name))
+            .. kill
+            .. restore
+        )
+        require("neokitty.log").debug(("frame id=%d alive=%d kill=%s"):format(
+          p.frame_outer,
+          #p.frames,
+          kill == "" and "-" or (kill:match("_G([^;]*)") or "?")
+        ))
+        forwarded = true
+      end
+    end
+  end
+  return forwarded
+end
+
 --- Draw placements with direct screen positioning (no placeholder support).
 ---@param buf integer
 ---@param force? boolean
-local function draw_direct(buf, force)
+---@param prefix? string raw sequences emitted in the same write
+local function draw_direct(buf, force, prefix)
   local pls = M.placements[buf]
   local tab = vim.api.nvim_get_current_tabpage()
   for _, win in ipairs(vim.fn.win_findbuf(buf)) do
@@ -321,7 +470,7 @@ local function draw_direct(buf, force)
       local restore = cursor_restore(win)
       local out = {}
       for _, p in pairs(pls) do
-        if p.mode == "inline" and p.placeholder then
+        if (p.mode == "inline" and p.placeholder) or p.raw then
           goto continue
         end
         local img = M.images[p.img]
@@ -350,7 +499,7 @@ local function draw_direct(buf, force)
         ::continue::
       end
       if #out > 0 then
-        kitty.emit(table.concat(out) .. restore)
+        kitty.emit((prefix or "") .. table.concat(out) .. restore)
       end
     end
   end
@@ -361,7 +510,8 @@ end
 --- Draw every placement of a buffer.
 ---@param buf integer
 ---@param force? boolean
-function M.draw(buf, force)
+---@param prefix? string raw sequences emitted in the same write
+function M.draw(buf, force, prefix)
   local pls = M.placements[buf]
   if not pls or vim.tbl_isempty(pls) then
     return
@@ -378,14 +528,15 @@ function M.draw(buf, force)
       -- (re)rendered when the anchor changes, not when the window scrolls.
       if img and (force or not p.placeholder) then
         M.ensure_transmitted(img)
-        render_placeholders(buf, p, img)
+        render_placeholders(buf, p, img, prefix)
+        prefix = nil
       end
     else
       direct = true
     end
   end
   if direct then
-    draw_direct(buf, force)
+    draw_direct(buf, force, prefix)
   end
 end
 
@@ -398,6 +549,14 @@ function M.del_placement(buf, pid)
     return
   end
   local function del(p)
+    if p.raw and p.frames and #p.frames > 0 then
+      for _, id in ipairs(p.frames) do
+        kitty.delete(id)
+      end
+      require("neokitty.log").debug(("raw delete %d frame(s)"):format(#p.frames))
+      p.frames = {}
+      redraw_soon()
+    end
     if p.ns then
       pcall(vim.api.nvim_buf_clear_namespace, buf, p.ns, 0, -1)
       pcall(vim.api.nvim_del_namespace, p.ns)
@@ -417,6 +576,20 @@ function M.del_placement(buf, pid)
     del(p)
   end
   M.placements[buf] = nil
+end
+
+--- Drop an image from the local registry without telling the terminal (the
+--- caller batches `a=d` with the next placement to avoid a blank frame).
+---@param img_id integer
+function M.forget(img_id)
+  local img = M.images[img_id]
+  if not img then
+    return
+  end
+  if img.path then
+    pcall(uv.fs_unlink, img.path)
+  end
+  M.images[img_id] = nil
 end
 
 --- Delete an image and every placement using it.
@@ -445,6 +618,62 @@ function M.del_image(buf, img_id)
   end
 end
 
+--- Drop every placement and image of a buffer (`a=d` without argument, which
+--- mpv sends when it starts or stops).
+---@param buf integer
+function M.clear(buf)
+  local pls = M.placements[buf] or {}
+  for _, p in pairs(pls) do
+    if p.raw and p.frames and #p.frames > 0 then
+      for _, id in ipairs(p.frames) do
+        kitty.delete(id)
+      end
+      M.delete_cell(buf, p)
+      -- the frames may also live in the terminal's scrollback, where the image
+      -- ids do not reach: wipe every image, then put our own placements back
+      kitty.delete_all()
+      require("neokitty.log").debug(("raw clear %d frame(s)"):format(#p.frames))
+      p.frames = {}
+      redraw_soon()
+      vim.schedule(function()
+        require("neokitty.render").draw_all(true)
+      end)
+    end
+    if p.ns then
+      pcall(vim.api.nvim_buf_clear_namespace, buf, p.ns, 0, -1)
+      pcall(vim.api.nvim_del_namespace, p.ns)
+    end
+    local img = M.images[p.img]
+    if img then
+      kitty.delete(img.outer)
+      if img.path then
+        pcall(uv.fs_unlink, img.path)
+      end
+      M.images[p.img] = nil
+    end
+  end
+  M.placements[buf] = nil
+end
+
+--- Drop the video frames whose shared memory object is gone.
+---
+--- mpv does not reliably send its final `a=d` (only one is seen, at start), so
+--- the frames would stay on screen after playback. The player unlinks its
+--- shared memory object when it stops: that is the signal we watch.
+function M.reap()
+  local gone = {}
+  for buf, pls in pairs(M.placements) do
+    for pid, p in pairs(pls) do
+      if p.raw and p.shm and vim.fn.filereadable("/dev/shm/" .. p.shm) == 0 then
+        gone[#gone + 1] = { buf = buf, pid = pid, p = p }
+      end
+    end
+  end
+  for _, item in ipairs(gone) do
+    M.del_placement(item.buf, item.pid)
+  end
+end
+
 --- Redraw placements of every visible terminal buffer.
 ---@param force? boolean
 function M.draw_all(force)
@@ -467,6 +696,7 @@ function M.setup()
       if vim.tbl_isempty(M.placements) then
         return
       end
+      M.reap()
       M.draw_all(math.floor((ticks * ms) / 1000) % 4 == 0)
     end)
   )
