@@ -10,6 +10,7 @@ local log = require("neokitty.log")
 ---@field pending? { ctrl: table<string,string>, parts: string[] }
 ---@field pids table<string, integer>  inner placement id -> our placement id
 ---@field counter integer
+---@field auto_frame? table  last `a=T` frame sent without an image id
 
 M.bufs = {} ---@type table<integer, neokitty.BufState>
 
@@ -35,8 +36,9 @@ end
 ---@param ctrl table<string,string>
 ---@param line integer
 ---@param col integer
+---@param forced? integer reuse this placement id instead of a new one
 ---@return integer
-local function placement_id(buf, s, ctrl, line, col)
+local function placement_id(buf, s, ctrl, line, col, forced)
   local key
   if ctrl.p then
     key = "p:" .. ctrl.p
@@ -46,12 +48,55 @@ local function placement_id(buf, s, ctrl, line, col)
     key = ("a:%d:%d"):format(line, col)
   end
   local pid = s.pids[key]
+  if not pid and forced then
+    pid = forced
+    s.pids[key] = pid
+  end
   if not pid then
     s.counter = s.counter + 1
     pid = render.pid + buf * 100 + s.counter
     s.pids[key] = pid
   end
   return pid
+end
+
+--- How long a burst of auto-id frames may pause before it counts as finished
+--- (slow GIFs can have one frame every couple of seconds).
+local AUTO_GAP_MS = 3000
+
+--- Drop an animated burst: its placement, its current image and the terminal
+--- pixels it painted. The repaint matters: the terminal keeps showing the last
+--- frame until the cells under it are painted again, and a shell that runs the
+--- next command writes on those cells.
+---@param buf integer
+---@param frame table
+local function clean_auto(buf, frame)
+  log.debug(("animation done pid=%d frames=%d"):format(frame.pid, frame.count or 0))
+  render.del_placement(buf, frame.pid)
+  render.forget(frame.img)
+  vim.schedule(function()
+    if vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.cmd, "redraw!")
+    end
+  end)
+end
+
+--- Forget an animation once no new frame arrived for a while (viu exits, the
+--- user interrupts it). A single frame is left alone: that is a still image.
+---@param buf integer
+---@param s neokitty.BufState
+---@param gen integer
+local function watch_auto(buf, s, gen)
+  vim.defer_fn(function()
+    local frame = s.auto_frame
+    if not frame or frame.gen ~= gen then
+      return
+    end
+    s.auto_frame = nil
+    if frame.count >= 2 then
+      clean_auto(buf, frame)
+    end
+  end, AUTO_GAP_MS)
 end
 
 ---@param buf integer
@@ -67,13 +112,42 @@ local function place(buf, ctrl, img_id, cursor, mode)
     return
   end
   local s = state(buf)
-  local pid = placement_id(buf, s, ctrl, line, col)
+  local now = (vim.uv or vim.loop).now()
+  -- Animated GIFs (viu) resend a complete image per frame, without an image id.
+  -- Treat a burst of such frames as one animation: keep one placement, pinned
+  -- to the anchor of the first frames (viu rewinds the cursor between frames,
+  -- and the reported cursor can still drift when the image reaches an edge),
+  -- and clean everything up once the burst goes quiet.
+  local frame = ctrl._auto and s.auto_frame or nil
+  local burst = frame
+    and now - frame.at < AUTO_GAP_MS
+    and frame.width == width
+    and frame.height == height
+    and math.abs(line - frame.line) <= 1
+  if frame and not burst and frame.count >= 2 then
+    -- the previous animation is over: drop it, the shell has moved on
+    clean_auto(buf, frame)
+    s.auto_frame = nil
+    frame = nil
+  end
+  local pid
+  if burst then
+    -- Keep the anchor of the first frame. viu rewinds the cursor between
+    -- frames, but Neovim's grid cursor can drift by a cell or a line around
+    -- images that reach an edge; following it would move the animation.
+    line, col = frame.line, frame.col
+    pid = placement_id(buf, s, ctrl, line, col, frame.pid)
+  else
+    pid = placement_id(buf, s, ctrl, line, col)
+  end
   local prev = render.placements[buf] and render.placements[buf][pid]
   -- Video (mpv) sends a new image at the same anchor on every frame. Keep the
   -- terminal image id and replace its data, then re-place it: no delete is
   -- emitted, so the terminal never paints a frame with the image missing (that
-  -- was the flicker), and memory stays flat.
-  if prev and mode == "direct" and prev.img ~= img_id then
+  -- was the flicker), and memory stays flat. Animated GIFs are handled above:
+  -- they get a new image id per frame, because re-transmitting under the same
+  -- id does not repaint the placement on every terminal.
+  if prev and prev.img ~= img_id and mode == "direct" and not ctrl._auto then
     local old = render.images[prev.img]
     local new = render.images[img_id]
     if old and new and old.width == new.width and old.height == new.height then
@@ -130,6 +204,22 @@ local function place(buf, ctrl, img_id, cursor, mode)
   log.debug(("place img=%d pid=%d at %d,%d (%dx%d) images=%d"):format(
     img_id, pid, line, col, width, height, vim.tbl_count(render.images)
   ))
+  if ctrl._auto then
+    local count = (frame and burst and frame.count or 0) + 1
+    local gen = (frame and burst and frame.gen or 0) + 1
+    s.auto_frame = {
+      pid = pid,
+      img = img_id,
+      line = line,
+      col = col,
+      width = width,
+      height = height,
+      at = now,
+      count = count,
+      gen = gen,
+    }
+    watch_auto(buf, s, gen)
+  end
 end
 
 ---@param buf integer
@@ -199,8 +289,11 @@ local function on_sequence(buf, chan, data)
     if action == "T" and ctrl.U ~= "1" then
       -- C=1: the client owns the layout (mpv draws frame by frame), so place
       -- directly; otherwise this is an inline display and placeholders are
-      -- better (they scroll and crop natively).
-      place(buf, ctrl, img_id, data.cursor, ctrl.C == "1" and "direct" or "inline")
+      -- better (they scroll and crop natively). Frames without an image id
+      -- (viu's animated GIFs) are also placed directly: they are replaced
+      -- several times per second and must not linger as placeholder cells.
+      local direct = ctrl.C == "1" or ctrl._auto
+      place(buf, ctrl, img_id, data.cursor, direct and "direct" or "inline")
     end
     -- Stay quiet on success: several clients (viuer, chafa, ...) do not
     -- drain the reply and print it as garbage. Errors are reported instead.
@@ -279,7 +372,22 @@ local function on_sequence(buf, chan, data)
   end
 
   if action == "f" or action == "a" then
-    -- animations are not supported
+    -- Animation frames (`a=f`) and controls (`a=a`): the terminal plays them,
+    -- we only have to translate the image id we assigned for this client image.
+    -- Frames follow the root transmission, which already registered the image.
+    if ctrl.i then
+      local img = render.images[tonumber(ctrl.i)]
+      if not img then
+        log.debug(("ignoring %s for unknown image %s"):format(action, ctrl.i))
+        return
+      end
+      -- frames can arrive before the image is displayed: make sure the root
+      -- transmission reaches the terminal first, otherwise the frame is lost
+      render.ensure_transmitted(img)
+      log.debug(("forward %s i=%s r=%s s=%s"):format(action, tostring(ctrl.i), tostring(ctrl.r), tostring(ctrl.s)))
+      ctrl.i = tostring(img.outer)
+    end
+    kitty.emit(kitty.seq(ctrl, payload))
     return
   end
 end

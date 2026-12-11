@@ -347,8 +347,13 @@ func (p *parser) advanceCursor(ctrl map[string]string) {
 		}
 		b.WriteString(spaces)
 	}
-	b.WriteString("\x1b8")
-	fmt.Fprintf(&b, "\x1b[%dB", rows)
+	// Do not restore after the last row: kitty leaves the cursor to the right
+	// of the placement and down by rows-1 (rows go from the top-left cell to
+	// the bottom-right one). Emitting the spaces naturally reproduces that,
+	// including the extra line when the image reaches the right edge. It used
+	// to jump down by `rows`, one line too far: programs that rewind by the
+	// image height before the next frame (viu on animated GIFs) then drifted
+	// one line per frame.
 	// "\x1b8" == DECRC, "\x1b[<n>B" == CUD (never scrolls)
 	p.write([]byte(b.String()))
 }
