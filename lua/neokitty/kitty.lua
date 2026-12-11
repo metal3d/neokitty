@@ -96,6 +96,19 @@ function M.transmit(id, ctrl, data)
   M.emit(table.concat(out))
 end
 
+--- Transmit an image living in a POSIX shared memory object (the terminal
+--- reads it directly, like `t=f` but zero-copy).
+---@param id integer
+---@param ctrl table<string, string|number> extra control keys
+---@param name string shared memory object name (without /dev/shm/)
+function M.transmit_shm(id, ctrl, name)
+  local c = { a = "t", t = "s", i = id, q = 2 }
+  for k, v in pairs(ctrl) do
+    c[k] = v
+  end
+  M.emit(M.seq(c, vim.base64.encode(name)))
+end
+
 --- Transmit an image from a file path (the terminal reads it directly).
 ---@param id integer
 ---@param ctrl table<string, string|number> extra control keys
@@ -132,8 +145,10 @@ end
 ---@param placement_id? integer
 function M.delete(img_id, _placement_id)
   -- NOTE: `d=p` (delete by placement id) is not honoured by every terminal
-  -- (ghostty ignores it); we keep one placement per image so `d=i` is enough.
-  M.emit(M.seq({ a = "d", d = "i", i = img_id, q = 2 }))
+  -- (ghostty ignores it); we keep one placement per image so the image id is
+  -- enough. Uppercase `I` also frees the pixels: lowercase `i` only drops the
+  -- placement, and a video would grow the terminal's memory frame after frame.
+  M.emit(M.seq({ a = "d", d = "I", i = img_id, q = 2 }))
 end
 
 --- Delete every image known to the terminal.
