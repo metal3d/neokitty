@@ -377,6 +377,93 @@ end
 ---@param p neokitty.Placement
 ---@param win integer
 ---@return table? geometry
+--- Screen cell (1-based) of a buffer position, or nil when not visible.
+---@param win integer
+---@param line integer
+---@param col integer
+---@return integer? row
+---@return integer? col
+function M.screen_pos(win, line, col)
+  local info = vim.fn.getwininfo(win)[1]
+  if not info or info.height <= 0 or info.width <= 0 then
+    return nil
+  end
+  local row_local = line - info.topline
+  local col_local = col - info.leftcol
+  if row_local < 0 or col_local < 0 or row_local >= info.height or col_local >= info.width then
+    return nil
+  end
+  return info.winrow + row_local, info.wincol + col_local
+end
+
+--- Rectangles of the floating windows in the current tab (1-based cells).
+local function float_rects()
+  local out = {}
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local cfg = vim.api.nvim_win_get_config(win)
+    if cfg.relative and cfg.relative ~= "" then
+      local pos = vim.api.nvim_win_get_position(win) -- 0-based
+      out[#out + 1] = {
+        win = win,
+        row = pos[1] + 1,
+        col = pos[2] + 1,
+        height = vim.api.nvim_win_get_height(win),
+        width = vim.api.nvim_win_get_width(win),
+      }
+    end
+  end
+  return out
+end
+
+--- True when the placement cannot be shown: its buffer is not displayed in the
+--- current tab, or a floating window (image preview, hover, …) covers it.
+--- The images are drawn above the text, so a float cannot hide them by itself.
+---@param buf integer
+---@param p neokitty.Placement
+---@return boolean
+local function covered(buf, p)
+  local win
+  for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+    if
+      vim.api.nvim_win_is_valid(w)
+      and vim.api.nvim_win_get_tabpage(w) == vim.api.nvim_get_current_tabpage()
+    then
+      win = w
+      break
+    end
+  end
+  if not win then
+    return true
+  end
+  local row, col
+  if p.mode == "inline" then
+    row, col = M.screen_pos(win, p.line, p.col)
+  else
+    local g = geometry(p, win)
+    if not g then
+      return true
+    end
+    row, col = g.row, g.col
+  end
+  if not row or not col then
+    return true
+  end
+  local bottom, right = row + p.height - 1, col + p.width - 1
+  for _, f in ipairs(float_rects()) do
+    -- an image displayed *inside* a float is not covered by it
+    if
+      f.win ~= win
+      and row <= f.row + f.height - 1
+      and bottom >= f.row
+      and col <= f.col + f.width - 1
+      and right >= f.col
+    then
+      return true
+    end
+  end
+  return false
+end
+
 --- Delete every image intersecting the placement's cell.
 ---
 --- `d=P` is a cell-scoped delete: it removes the frames stacked at that spot
@@ -535,7 +622,9 @@ local function draw_direct(buf, force, prefix)
       local restore = cursor_restore(win)
       local out = {}
       for _, p in pairs(pls) do
-        if (p.mode == "inline" and p.placeholder) or p.raw then
+        if p.hidden then
+          -- covered by a float: keep it out of the screen
+        elseif (p.mode == "inline" and p.placeholder) or p.raw then
           goto continue
         end
         local img = M.images[p.img]
@@ -587,15 +676,35 @@ function M.draw(buf, force, prefix)
   end
   local direct = false
   for _, p in pairs(pls) do
-    if p.ns and (p.mode == "direct" or not M.placeholders()) then
+    local img = M.images[p.img]
+    if covered(buf, p) then
+      if not p.hidden then
+        p.hidden = true
+        if p.ns then
+          pcall(vim.api.nvim_buf_clear_namespace, buf, p.ns, 0, -1)
+        end
+        p.placeholder = nil
+        if img then
+          kitty.delete(img.outer)
+          img.transmitted = nil
+        end
+      end
+    elseif p.hidden then
+      p.hidden = nil
+      if img then
+        img.transmitted = nil
+      end
+    end
+    if not p.hidden and p.ns and (p.mode == "direct" or not M.placeholders()) then
       -- the placement changed rendering mode: drop the placeholder cells
       pcall(vim.api.nvim_buf_clear_namespace, buf, p.ns, 0, -1)
       pcall(vim.api.nvim_del_namespace, p.ns)
       p.ns = nil
       p.placeholder = nil
     end
-    local img = M.images[p.img]
-    if p.mode == "inline" and M.placeholders() then
+    if p.hidden then
+      -- covered by a float or not displayed: nothing to draw
+    elseif p.mode == "inline" and M.placeholders() then
       -- placeholder placements live in the buffer grid: they only need to be
       -- (re)rendered when the anchor changes, not when the window scrolls.
       if img and (force or not p.placeholder) then
