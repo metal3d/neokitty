@@ -279,7 +279,22 @@ local function on_sequence(buf, chan, data)
   end
 
   if action == "f" or action == "a" then
-    -- animations are not supported
+    -- Animation frames (`a=f`) and controls (`a=a`): the terminal plays them,
+    -- we only have to translate the image id we assigned for this client image.
+    -- Frames follow the root transmission, which already registered the image.
+    if ctrl.i then
+      local img = render.images[tonumber(ctrl.i)]
+      if not img then
+        log.debug(("ignoring %s for unknown image %s"):format(action, ctrl.i))
+        return
+      end
+      -- frames can arrive before the image is displayed: make sure the root
+      -- transmission reaches the terminal first, otherwise the frame is lost
+      render.ensure_transmitted(img)
+      log.debug(("forward %s i=%s r=%s s=%s"):format(action, tostring(ctrl.i), tostring(ctrl.r), tostring(ctrl.s)))
+      ctrl.i = tostring(img.outer)
+    end
+    kitty.emit(kitty.seq(ctrl, payload))
     return
   end
 end

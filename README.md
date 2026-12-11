@@ -190,7 +190,7 @@ Caveats:
 | scrolling / cropping (wezterm) | image hidden until fully visible |
 | video frames (`a=T` per frame, `C=1`, mpv) | ✅ |
 | unicode placeholders (`U=1`) | ❌ |
-| animations (`a=f`, `a=a`) | ❌ |
+| animations (`a=f`, `a=a`) | forwarded (the host terminal plays them) |
 | sixel / iTerm2 protocols | ❌ |
 
 ## How images are anchored
@@ -256,6 +256,11 @@ re-placed in between — no flicker, and the terminal does not accumulate frames
   move, but supported).
 - The cost is one pty round trip per frame through Lua; a video in a side window
   is fine, do not expect 60 fps full screen at 4K.
+- Animated **GIFs** (e.g. `viu`) do not animate properly yet: they re-send a full
+  `a=T` image per frame, and each one advances the cursor, so the frames stack
+  instead of replacing each other. Kitkat's native animation frames (`a=f` +
+  `a=a`) are forwarded as-is, though: clients that use them (`timg`, `kitten
+  icat`) animate if the host terminal implements them — `viu` does not.
 - Frames are kept in a small sliding window (6 generations, fewer for big
   images) and freed as new ones arrive, so the terminal never holds the whole
   video. When the player stops — it unlinks its shared memory object — the
