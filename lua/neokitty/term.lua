@@ -257,6 +257,23 @@ end
 ---@param chan integer
 ---@param data vim.event.termrequest.data
 local function on_sequence(buf, chan, data)
+  -- OSC 0/2 set the terminal title. Use it as the buffer name: the tab would
+  -- otherwise show the shim command (`neokitty-shim`) instead of the program
+  -- name (`OpenCode`, …). The shim forwards the sequence; Neovim only stores
+  -- it in b:term_title and never renames the terminal buffer.
+  local title = data.sequence:match("^\27%]0;(.*)") or data.sequence:match("^\27%]2;(.*)")
+  if title then
+    title = title:gsub("\7$", ""):gsub("\27\\$", "")
+    if
+      title ~= ""
+      and require("neokitty").config.term_title
+      and title ~= vim.api.nvim_buf_get_name(buf)
+    then
+      pcall(vim.api.nvim_buf_set_name, buf, title)
+    end
+    return
+  end
+
   local ctrl, payload = kitty.parse(data.sequence)
   local action = ctrl.a
   local s = state(buf)
