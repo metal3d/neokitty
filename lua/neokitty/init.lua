@@ -11,7 +11,8 @@ M.defaults = {
   -- cells by the host terminal; they are re-emitted after scrolls and redraws.
   refresh_ms = 250,
   -- Rename a terminal buffer after the title its program sets (OSC 0/2), so a
-  -- shim-wrapped terminal shows `OpenCode` rather than `neokitty-shim`.
+  -- shim-wrapped terminal shows `OpenCode` rather than `neokitty-shim`. The name
+  -- stays a `term://…` URL, never a bare path.
   term_title = true,
   -- Answer kitty capability queries ourselves. Disabled automatically when the
   -- pty shim (`neokitty-shim`) is in use, since the shim already answers them.

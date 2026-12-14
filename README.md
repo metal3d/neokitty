@@ -102,6 +102,7 @@ previews, … render as real images.
 require("neokitty").setup({
   zindex = 1,        -- images are drawn above text (required: bgs would hide them)
   refresh_ms = 250,  -- placement refresh interval
+  term_title = true, -- follow the program's OSC 0/2 title in the tab
   answer_queries = true, -- answered by the shim when it is in use
   transfer = "auto", -- "file" (t=f), "inline" (t=d) or "auto" (inline over ssh)
   placeholders = nil, -- true/false, nil = detect ghostty/kitty (and ssh)
