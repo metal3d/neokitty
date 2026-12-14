@@ -253,10 +253,30 @@ local function place(buf, ctrl, img_id, cursor, mode)
   end
 end
 
+--- Buffer name that shows a program's OSC title in the tab.
+---
+--- The name stays a `term://` URL: `nvim_buf_set_name()` resolves a bare name
+--- against the current directory, so renaming to `OpenCode` actually names the
+--- buffer `<cwd>/OpenCode`. File-oriented plugins then see a phantom file and
+--- may try to watch or read it (snacks explorer watches it and reports ENOENT).
+---
+--- The buffer number keeps the name unique (two programs may share a title) and
+--- the title comes last so tablines that show the tail (`bufferline`) display
+--- exactly the title.
+---@param bufnr integer
+---@param title string
+---@return string
+function M.title_name(bufnr, title)
+  return ("term://%d/%s"):format(bufnr, title)
+end
+
 ---@param buf integer
 ---@param chan integer
 ---@param data vim.event.termrequest.data
 local function on_sequence(buf, chan, data)
+  local cfg = require("neokitty").config
+  local s = state(buf)
+
   -- OSC 0/2 set the terminal title. Use it as the buffer name: the tab would
   -- otherwise show the shim command (`neokitty-shim`) instead of the program
   -- name (`OpenCode`, …). The shim forwards the sequence; Neovim only stores
@@ -264,20 +284,17 @@ local function on_sequence(buf, chan, data)
   local title = data.sequence:match("^\27%]0;(.*)") or data.sequence:match("^\27%]2;(.*)")
   if title then
     title = title:gsub("\7$", ""):gsub("\27\\$", "")
-    if
-      title ~= ""
-      and require("neokitty").config.term_title
-      and title ~= vim.api.nvim_buf_get_name(buf)
-    then
-      pcall(vim.api.nvim_buf_set_name, buf, title)
+    if title ~= "" and cfg.term_title then
+      local name = M.title_name(buf, title)
+      if name ~= vim.api.nvim_buf_get_name(buf) then
+        pcall(vim.api.nvim_buf_set_name, buf, name)
+      end
     end
     return
   end
 
   local ctrl, payload = kitty.parse(data.sequence)
   local action = ctrl.a
-  local s = state(buf)
-  local cfg = require("neokitty").config
 
 
   if ctrl.x == "nkclear" then

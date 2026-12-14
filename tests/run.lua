@@ -33,6 +33,25 @@ eq(ctrl.t, "d", "parse query transmission")
 local seq = kitty.seq({ a = "p", i = 1, p = 2, C = 1 }, nil)
 eq(seq, "\27_GC=1,a=p,i=1,p=2\27\\", "encode placement")
 
+-- OSC 0/2 title: the tab name must stay a terminal URL. A bare title would be
+-- resolved by nvim_buf_set_name() as <cwd>/<title>, and file-oriented plugins
+-- (snacks explorer) then try to watch that phantom directory.
+local term = require("neokitty.term")
+eq(term.title_name(21, "OpenCode"), "term://21/OpenCode", "title is a terminal URL")
+eq(
+  term.title_name(21, "user@host:~/src/demo"),
+  "term://21/user@host:~/src/demo",
+  "shell title is a terminal URL"
+)
+eq(term.title_name(21, "OpenCode"):sub(1, 7), "term://", "title is never a bare path")
+eq(vim.fn.fnamemodify(term.title_name(21, "OpenCode"), ":t"), "OpenCode", "tab shows the title")
+eq(
+  vim.fn.fnamemodify(term.title_name(21, "user@host:~/src/demo"), ":t"),
+  "demo",
+  "tab shows the title tail"
+)
+eq(term.title_name(21, "OpenCode") ~= term.title_name(22, "OpenCode"), true, "two terminals, one title")
+
 -- payload decoding from a file
 local path = vim.fn.tempname()
 vim.fn.writefile({ "hello" }, path)
